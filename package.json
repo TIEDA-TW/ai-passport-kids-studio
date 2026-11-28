@@ -1,0 +1,39 @@
+{
+  "name": "ai-passport-kids-pwa",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "AI Passport 兒童友善零伺服器 PWA 創作平台",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "dependencies": {
+    "@micropython/micropython-webassembly-pyscript": "^1.29.0-6",
+    "esptool-js": "^0.7.1",
+    "html5-qrcode": "^2.3.8",
+    "idb": "^8.0.4",
+    "lucide-react": "^1.82.0",
+    "qrcode": "^1.5.4",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "web-serial-polyfill": "^1.0.15"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.1.4",
+    "@types/qrcode": "^1.5.5",
+    "@types/react": "^19.1.2",
+    "@types/react-dom": "^19.1.2",
+    "@vitejs/plugin-react": "^4.4.1",
+    "fake-indexeddb": "^6.0.0",
+    "jsdom": "^26.1.0",
+    "tailwindcss": "^4.1.4",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5",
+    "vite-plugin-pwa": "^1.0.0",
+    "vitest": "^3.1.3"
+  }
+}

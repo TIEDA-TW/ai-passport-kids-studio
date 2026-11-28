@@ -1,0 +1,1757 @@
+# -*- coding: utf-8 -*-
+# AI Passport 統一硬體抽象層 (passport.py / passport_sdk.py)
+# 採用 32px 條帶 C 加速雙緩衝 (framebuf)、多尺寸點陣字型、像素精靈、滑音音效與麥克風偵測
+
+import gc
+import time
+
+try:
+    import ujson as json
+except ImportError:
+    import json
+
+try:
+    import framebuf
+except ImportError:
+    framebuf = None
+
+try:
+    from machine import ADC, I2C, I2S, Pin
+except ImportError:
+    ADC = I2C = I2S = Pin = None
+
+try:
+    from st7789 import ST7789
+except ImportError:
+    ST7789 = None
+
+try:
+    from es8311 import ES8311
+except ImportError:
+    ES8311 = None
+
+# 常用與掌機美學 RGB565 顏色常數（與網頁模擬器 100% 一致）
+BLACK = 0x0000
+WHITE = 0xFFFF
+RED = 0xF800
+GREEN = 0x07E0
+BLUE = 0x001F
+YELLOW = 0xFFE0
+CYAN = 0x07FF
+MAGENTA = 0xF81F
+ORANGE = 0xFD20
+PURPLE = 0x8010
+PINK = 0xFC9F
+GRAY = 0x8410
+DARK_GRAY = 0x2104
+DARK_BLUE = 0x10A6
+NAVY = 0x000F
+
+# 擴充暖奶油像素／復古掌機色盤
+CREAM = 0xFFBC
+SKY = 0x867F
+MINT = 0x77B5
+CORAL = 0xFB4C
+GOLD = 0xFEA0
+BROWN = 0x6224
+LIGHT_GRAY = 0xC618
+DARK_GREEN = 0x0360
+INDIGO = 0x4810
+SOFT_PINK = 0xFDB8
+PEACH = 0xFD74
+SLATE = 0x39E7
+
+_BAND_H = 32
+_NUM_BANDS = 10  # 320 / 32 = 10 條帶
+
+# 內建 8x8 像素圖示庫（# 為主色、o 為亮色點綴、d 為深色點綴）
+_ICONS = {
+    "heart": (
+        ".##..##.",
+        "#o##o###",
+        "########",
+        "########",
+        ".######.",
+        "..####..",
+        "...##...",
+        "........",
+    ),
+    "heart_empty": (
+        ".##..##.",
+        "#..##..#",
+        "#......#",
+        "#......#",
+        ".#....#.",
+        "..#..#..",
+        "...##...",
+        "........",
+    ),
+    "star": (
+        "...##...",
+        "...##...",
+        "########",
+        ".######.",
+        "..####..",
+        ".##..##.",
+        "##....##",
+        "........",
+    ),
+    "star_empty": (
+        "...##...",
+        "..#..#..",
+        "###..###",
+        ".#....#.",
+        "..#..#..",
+        ".#.##.#.",
+        "#......#",
+        "........",
+    ),
+    "coin": (
+        "..####..",
+        ".######.",
+        "##o##o##",
+        "##o##o##",
+        "##o##o##",
+        "##o##o##",
+        ".######.",
+        "..####..",
+    ),
+    "trophy": (
+        "########",
+        "#o####o#",
+        ".######.",
+        "..####..",
+        "...##...",
+        "...##...",
+        "..####..",
+        ".######.",
+    ),
+    "battery": (
+        "######..",
+        "#oooo#..",
+        "#oooo##.",
+        "#oooo##.",
+        "#oooo#..",
+        "######..",
+        "........",
+        "........",
+    ),
+    "sound": (
+        "....#...",
+        "..###.#.",
+        "#####..#",
+        "#####.#.",
+        "#####.#.",
+        "#####..#",
+        "..###.#.",
+        "....#...",
+    ),
+    "mute": (
+        "....#...",
+        "..###...",
+        "#####.#.",
+        "######..",
+        "#####.#.",
+        "#####...",
+        "..###...",
+        "....#...",
+    ),
+    "cloud": (
+        "..###...",
+        ".#####..",
+        "#######.",
+        "########",
+        ".######.",
+        "........",
+        "........",
+        "........",
+    ),
+    "bolt": (
+        "....###.",
+        "...###..",
+        "..###...",
+        ".######.",
+        "...###..",
+        "..###...",
+        ".##.....",
+        "........",
+    ),
+    "skull": (
+        "..####..",
+        ".######.",
+        "#d####d#",
+        "#d####d#",
+        ".######.",
+        "..####..",
+        "..#.##.#",
+        "........",
+    ),
+    "crown": (
+        "#..##..#",
+        "##o##o##",
+        "########",
+        "########",
+        "########",
+        ".######.",
+        "........",
+        "........",
+    ),
+    "mic": (
+        "..####..",
+        ".######.",
+        ".######.",
+        ".######.",
+        "..####..",
+        "#..##..#",
+        ".######.",
+        "...##...",
+    ),
+}
+
+_ICON_DEFAULT_COLORS = {
+    "heart": RED,
+    "heart_empty": GRAY,
+    "star": GOLD,
+    "star_empty": GRAY,
+    "coin": GOLD,
+    "trophy": GOLD,
+    "battery": MINT,
+    "sound": CYAN,
+    "mute": CORAL,
+    "cloud": WHITE,
+    "bolt": YELLOW,
+    "skull": LIGHT_GRAY,
+    "crown": GOLD,
+    "mic": CORAL,
+}
+
+
+def rgb(r, g, b):
+    """將 0-255 RGB 轉為 16-bit RGB565 色彩值"""
+    r = max(0, min(255, _to_int(r, 0)))
+    g = max(0, min(255, _to_int(g, 0)))
+    b = max(0, min(255, _to_int(b, 0)))
+    return ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3)
+
+
+_COLOR_NAMES = {
+    "BLACK": BLACK,
+    "WHITE": WHITE,
+    "RED": RED,
+    "GREEN": GREEN,
+    "BLUE": BLUE,
+    "YELLOW": YELLOW,
+    "CYAN": CYAN,
+    "MAGENTA": MAGENTA,
+    "ORANGE": ORANGE,
+    "PURPLE": PURPLE,
+    "PINK": PINK,
+    "GRAY": GRAY,
+    "GREY": GRAY,
+    "DARK_GRAY": DARK_GRAY,
+    "DARK_GREY": DARK_GRAY,
+    "DARK_BLUE": DARK_BLUE,
+    "NAVY": NAVY,
+    "CREAM": CREAM,
+    "SKY": SKY,
+    "MINT": MINT,
+    "CORAL": CORAL,
+    "GOLD": GOLD,
+    "BROWN": BROWN,
+    "LIGHT_GRAY": LIGHT_GRAY,
+    "LIGHT_GREY": LIGHT_GRAY,
+    "DARK_GREEN": DARK_GREEN,
+    "INDIGO": INDIGO,
+    "SOFT_PINK": SOFT_PINK,
+    "PEACH": PEACH,
+    "SLATE": SLATE,
+}
+
+
+def _to_int(val, default=0):
+    """安全轉整數，避免 LLM 傳入 None 或 float 時觸發 TypeError/ValueError"""
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return 1 if val else 0
+    if isinstance(val, int):
+        return val
+    try:
+        return int(val)
+    except Exception:
+        try:
+            return int(float(val))
+        except Exception:
+            return default
+
+
+def _to_float(val, default=0.0):
+    """安全轉浮點數，避免 None 或異常型別導致崩潰"""
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return 1.0 if val else 0.0
+    try:
+        return float(val)
+    except Exception:
+        return default
+
+
+def _to_color(val, default=WHITE):
+    """安全解析 16-bit RGB565、RGB tuple、(r,g,b) 或顏色名稱/#RRGGBB 字串"""
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return WHITE if val else BLACK
+    if isinstance(val, (int, float)):
+        return int(val) & 0xFFFF
+    if isinstance(val, (tuple, list)) and len(val) >= 3:
+        return rgb(val[0], val[1], val[2])
+    if isinstance(val, str):
+        s = val.strip()
+        if s.startswith("#") and len(s) == 7:
+            try:
+                return rgb(int(s[1:3], 16), int(s[3:5], 16), int(s[5:7], 16))
+            except Exception:
+                return default
+        if s.lower().startswith("0x"):
+            try:
+                return int(s, 16) & 0xFFFF
+            except Exception:
+                return default
+        up = s.upper().replace("-", "_").replace(" ", "_")
+        if up in _COLOR_NAMES:
+            return _COLOR_NAMES[up]
+    return default
+
+
+def _resolve_size(val, default=1):
+    """安全解析字級數值或大小別名 (xs/sm/md/lg)"""
+    if val is None:
+        return default
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if s in ("xs", "sm", "small", "tiny"):
+            return 0
+        if s in ("md", "medium", "normal"):
+            return 1
+        if s in ("lg", "large", "big", "xl"):
+            return 2
+    return _to_int(val, default)
+
+
+def _be565(color):
+    """將標準 RGB565 轉為配合 Little-Endian framebuf.RGB565 輸出給 Big-Endian ST7789 之位元組序"""
+    c = int(color) & 0xFFFF
+    return ((c & 0xFF) << 8) | (c >> 8)
+
+
+def _load_glyph_tables():
+    """載入瀏覽器編譯的 12 / 16 / 24px 繁體中文點陣字型表"""
+    g12 = {}
+    g16 = {}
+    g24 = {}
+    try:
+        import font_cache  # type: ignore[import-not-found]
+        if hasattr(font_cache, "GLYPHS"):
+            g16.update(font_cache.GLYPHS)
+        if hasattr(font_cache, "GLYPHS_12"):
+            g12.update(font_cache.GLYPHS_12)
+        if hasattr(font_cache, "GLYPHS_24"):
+            g24.update(font_cache.GLYPHS_24)
+    except (ImportError, Exception):
+        pass
+    try:
+        import sys
+        m = sys.modules.get("__main__")
+        if m:
+            if hasattr(m, "_FONT_16"):
+                g16.update(m._FONT_16)
+            if hasattr(m, "_FONT_12"):
+                g12.update(m._FONT_12)
+            if hasattr(m, "_FONT_24"):
+                g24.update(m._FONT_24)
+    except Exception:
+        pass
+    return g12, g16, g24
+
+
+def _load_bitmap_table():
+    """載入瀏覽器編譯的全彩 RLE 掌機貼圖快取 (asset_cache.BITMAPS / __main__._BITMAPS)"""
+    bitmaps = {}
+    try:
+        import asset_cache  # type: ignore[import-not-found]
+        if hasattr(asset_cache, "BITMAPS"):
+            bitmaps.update(asset_cache.BITMAPS)
+    except (ImportError, Exception):
+        pass
+    try:
+        import sys
+        m = sys.modules.get("__main__")
+        if m and hasattr(m, "_BITMAPS"):
+            bitmaps.update(m._BITMAPS)
+    except Exception:
+        pass
+    return bitmaps
+
+
+def _round_inset(dy_idx, h, r):
+    """計算圓角矩形在第 dy_idx 列的左右內縮像素數"""
+    if r <= 0:
+        return 0
+    if dy_idx < r:
+        dy = (r - 1) - dy_idx
+        dx = int((r * r - dy * dy) ** 0.5)
+        return max(0, r - dx)
+    if dy_idx >= h - r:
+        dy = dy_idx - (h - r)
+        dx = int((r * r - dy * dy) ** 0.5)
+        return max(0, r - dx)
+    return 0
+
+
+class Display:
+    """240x320 ST7789 條帶雙緩衝螢幕封裝（僅佔 ~15 KiB RAM，完全零閃爍）"""
+
+    WIDTH = 240
+    HEIGHT = 320
+
+    def __init__(self):
+        self._lcd = ST7789() if ST7789 is not None else None
+        self._g12, self._g16, self._g24 = _load_glyph_tables()
+        self._bitmaps_hex = _load_bitmap_table()
+        self._bitmap_cache = {}
+        self._glyph_bytes = {}
+        self._sprite_cache = {}
+        self._main_font_checked = False
+        self._bg = BLACK
+        self._cmds = []
+        self._pending_flush = False
+        self._last_band_sigs = [None] * _NUM_BANDS
+        self._shake_until = 0
+        self._shake_amp = 0
+        self._shake_dx = 0
+        self._shake_dy = 0
+
+        if framebuf is not None:
+            self._band_buf = bytearray(self.WIDTH * _BAND_H * 2)
+            self._fb = framebuf.FrameBuffer(self._band_buf, self.WIDTH, _BAND_H, framebuf.RGB565)
+        else:
+            self._band_buf = None
+            self._fb = None
+
+        self._extra_ascii = {
+            ".": (0, 0x20, 0, 0, 0), ",": (0, 0x40, 0x20, 0, 0), "!": (0, 0, 0x2F, 0, 0),
+            "?": (2, 1, 0x29, 6, 0), "+": (8, 8, 0x3E, 8, 8), "/": (0x20, 0x10, 8, 4, 2),
+            "%": (0x23, 0x13, 8, 0x32, 0x31), "(": (0, 0x1C, 0x22, 0x22, 0),
+            ")": (0, 0x22, 0x22, 0x1C, 0), "_": (0x20, 0x20, 0x20, 0x20, 0x20),
+            "=": (0x14, 0x14, 0x14, 0x14, 0x14), "*": (0x14, 8, 0x3E, 8, 0x14),
+            "[": (0x3F, 0x21, 0x21, 0, 0), "]": (0, 0, 0x21, 0x21, 0x3F),
+            "'": (0, 7, 0, 0, 0), '"': (5, 0, 5, 0, 0), ":": (0, 0x14, 0, 0, 0),
+            "-": (8, 8, 8, 8, 8),
+        }
+
+    def reload_fonts(self):
+        self._g12, self._g16, self._g24 = _load_glyph_tables()
+        self._bitmaps_hex = _load_bitmap_table()
+        self._bitmap_cache.clear()
+        self._glyph_bytes.clear()
+        self._main_font_checked = True
+
+    def _ensure_main_font(self):
+        if not self._main_font_checked:
+            self._main_font_checked = True
+            g12, g16, g24 = _load_glyph_tables()
+            self._g12.update(g12)
+            self._g16.update(g16)
+            self._g24.update(g24)
+            self._bitmaps_hex.update(_load_bitmap_table())
+
+    def _get_decoded_bitmap(self, name):
+        """解析單列 RLE 全彩貼圖為 (w, h, pal_be_tuple, rows_bytes_tuple) 並快取"""
+        self._ensure_main_font()
+        cached = self._bitmap_cache.get(name)
+        if cached is not None:
+            return cached
+        hex_str = self._bitmaps_hex.get(name)
+        if not hex_str:
+            return None
+        try:
+            raw = bytes.fromhex(hex_str)
+            w = raw[0]
+            h = raw[1]
+            n_col = raw[2]
+            pos = 3
+            pal = [0]
+            for _ in range(n_col):
+                c565 = (raw[pos] << 8) | raw[pos + 1]
+                pal.append(_be565(c565))
+                pos += 2
+            rows = []
+            for _ in range(h):
+                rlen = raw[pos]
+                pos += 1
+                rows.append(raw[pos:pos + rlen])
+                pos += rlen
+            decoded = (w, h, tuple(pal), tuple(rows))
+            if len(self._bitmap_cache) >= 32:
+                self._bitmap_cache.clear()
+            self._bitmap_cache[name] = decoded
+            return decoded
+        except Exception:
+            return None
+
+    def _get_glyph_bytes(self, ch, px):
+        key = (ch, px)
+        raw = self._glyph_bytes.get(key)
+        if raw is not None:
+            return raw, px
+        if px == 12:
+            hex_data = self._g12.get(ch)
+            if hex_data:
+                raw = bytes.fromhex(hex_data)
+                self._glyph_bytes[key] = raw
+                return raw, 12
+        elif px == 24:
+            hex_data = self._g24.get(ch)
+            if hex_data:
+                raw = bytes.fromhex(hex_data)
+                self._glyph_bytes[key] = raw
+                return raw, 24
+        # 退回 16px 字表（確保不缺字、不崩潰）
+        key16 = (ch, 16)
+        raw16 = self._glyph_bytes.get(key16)
+        if raw16 is None:
+            hex16 = self._g16.get(ch)
+            if not hex16:
+                return None, 16
+            raw16 = bytes.fromhex(hex16)
+            self._glyph_bytes[key16] = raw16
+        return raw16, 16
+
+    def _update_shake(self):
+        now = time.ticks_ms()
+        if self._shake_amp > 0 and time.ticks_diff(self._shake_until, now) > 0:
+            # 確定性高速偽隨機震動偏移，避免額外 import random 開銷
+            a = self._shake_amp
+            self._shake_dx = ((now * 7) % (a * 2 + 1)) - a
+            self._shake_dy = ((now * 13) % (a * 2 + 1)) - a
+        else:
+            self._shake_amp = 0
+            self._shake_dx = 0
+            self._shake_dy = 0
+
+    def shake(self, ms=140, intensity=4, **kw):
+        """觸發螢幕微震動特效（適合受傷、撞擊、爆炸反饋）"""
+        if "duration" in kw and ms == 140:
+            ms = kw["duration"]
+        for k in ("amp", "power", "strength"):
+            if k in kw and intensity == 4:
+                intensity = kw[k]
+                break
+        self._shake_until = time.ticks_ms() + max(20, _to_int(ms, 140))
+        self._shake_amp = max(1, min(8, _to_int(intensity, 4)))
+
+    def clear(self, color=BLACK, **kw):
+        if color is BLACK:
+            if "bg" in kw:
+                color = kw["bg"]
+            elif "bg_color" in kw:
+                color = kw["bg_color"]
+        self._bg = _to_color(color, BLACK)
+        self._cmds = []
+        self._update_shake()
+        self._pending_flush = True
+
+    def pixel(self, x, y, color=WHITE, **kw):
+        x, y = _to_int(x), _to_int(y)
+        col = _to_color(color, WHITE)
+        if 0 <= x < self.WIDTH and 0 <= y < self.HEIGHT:
+            self._cmds.append((y, y + 1, 0, x, y, col))
+            self._pending_flush = True
+
+    def rect(self, x, y, w, h, color=WHITE, fill=True, **kw):
+        if color is WHITE:
+            if "bg" in kw:
+                color = kw["bg"]
+            elif "fill_color" in kw:
+                color = kw["fill_color"]
+        if "filled" in kw and fill is True:
+            fill = kw["filled"]
+        x, y, w, h = _to_int(x), _to_int(y), _to_int(w), _to_int(h)
+        if w <= 0 or h <= 0:
+            return
+        if y + h <= 0 or y >= self.HEIGHT or x + w <= 0 or x >= self.WIDTH:
+            return
+        col = _to_color(color, WHITE)
+        is_fill = bool(fill)
+        if is_fill and x <= 0 and y <= 0 and x + w >= self.WIDTH and y + h >= self.HEIGHT:
+            self._cmds = []
+        self._cmds.append((y, y + h, 1, x, y, w, h, col, is_fill))
+        self._pending_flush = True
+        border = kw.get("border", kw.get("border_color", kw.get("outline")))
+        if border is not None and is_fill:
+            self._cmds.append((y, y + h, 1, x, y, w, h, _to_color(border, WHITE), False))
+
+    def line(self, x0, y0, x1, y1, color=WHITE, **kw):
+        x0, y0, x1, y1 = _to_int(x0), _to_int(y0), _to_int(x1), _to_int(y1)
+        min_y = y0 if y0 < y1 else y1
+        max_y = (y1 if y1 > y0 else y0) + 1
+        if max_y <= 0 or min_y >= self.HEIGHT:
+            return
+        self._cmds.append((min_y, max_y, 2, x0, y0, x1, y1, _to_color(color, WHITE)))
+        self._pending_flush = True
+
+    def circle(self, cx, cy, r, color=WHITE, fill=True, **kw):
+        if "filled" in kw and fill is True:
+            fill = kw["filled"]
+        cx, cy, r = _to_int(cx), _to_int(cy), _to_int(r)
+        if r <= 0:
+            return
+        if cy + r + 1 <= 0 or cy - r >= self.HEIGHT:
+            return
+        self._cmds.append((cy - r, cy + r + 1, 3, cx, cy, r, _to_color(color, WHITE), bool(fill)))
+        self._pending_flush = True
+
+    def sprite(self, grid, x, y, palette=None, scale=2, flip_x=False, **kw):
+        """繪製像素矩陣精靈（'.' 或空白為透明，支援縮放與水平翻轉，預編譯為不可變 RLE）"""
+        if not grid or not isinstance(palette, dict):
+            return
+        if "flip" in kw and not flip_x:
+            flip_x = kw["flip"]
+        elif "mirror" in kw and not flip_x:
+            flip_x = kw["mirror"]
+        x, y = _to_int(x), _to_int(y)
+        sc = max(1, _to_int(scale, 2))
+        rows_count = len(grid)
+        h_px = rows_count * sc
+        if y + h_px <= 0 or y >= self.HEIGHT or x >= self.WIDTH:
+            return
+        pal_pairs = []
+        for k, v in palette.items():
+            if v is not None:
+                pal_pairs.append((str(k), _to_color(v, WHITE)))
+        pal_items = tuple(sorted(pal_pairs))
+        grid_tup = tuple(str(r) for r in grid)
+        cache_key = (grid_tup, pal_items, bool(flip_x))
+        rle = self._sprite_cache.get(cache_key)
+        if rle is None:
+            pal_map = dict(pal_items)
+            spans = []
+            for ri, row_str in enumerate(grid_tup):
+                src = row_str[::-1] if flip_x else row_str
+                n = len(src)
+                ci = 0
+                while ci < n:
+                    ch = src[ci]
+                    col = pal_map.get(ch) if ch not in (".", " ") else None
+                    if col is None:
+                        ci += 1
+                        continue
+                    run = 1
+                    while ci + run < n and src[ci + run] == ch:
+                        run += 1
+                    spans.append((ri, ci, run, col))
+                    ci += run
+            rle = tuple(spans)
+            if len(self._sprite_cache) >= 64:
+                self._sprite_cache.clear()
+            self._sprite_cache[cache_key] = rle
+        if rle:
+            self._cmds.append((y, y + h_px, 5, x, y, sc, rle))
+            self._pending_flush = True
+
+    def icon(self, name, x, y, color=None, scale=2, **kw):
+        """繪製內建 8x8 像素圖示（heart/star/coin/trophy/battery/sound/cloud/bolt/crown 等）"""
+        if "size" in kw and scale == 2:
+            scale = kw["size"]
+        grid = _ICONS.get(str(name))
+        if not grid:
+            return
+        default_col = _ICON_DEFAULT_COLORS.get(str(name), WHITE)
+        main_col = default_col if color is None else _to_color(color, default_col)
+        pal = {"#": main_col, "o": WHITE, "d": DARK_GRAY}
+        self.sprite(grid, x, y, pal, scale=scale)
+
+    def round_rect(self, x, y, w, h, r=8, color=WHITE, fill=True, border=None, **kw):
+        """繪製圓角矩形卡片，支援填滿與邊框描邊"""
+        if "radius" in kw and r == 8:
+            r = kw["radius"]
+        if color is WHITE:
+            if "bg" in kw:
+                color = kw["bg"]
+            elif "fill_color" in kw:
+                color = kw["fill_color"]
+        if "filled" in kw and fill is True:
+            fill = kw["filled"]
+        if border is None:
+            border = kw.get("border_color", kw.get("outline"))
+        # 防呆：若第 5 參數誤傳成大於 64 的 RGB565 色碼且 color 為預設，自動視為 color
+        if not isinstance(r, bool) and isinstance(r, int) and r > 64 and color == WHITE:
+            color = r
+            r = 8
+        x, y, w, h = _to_int(x), _to_int(y), _to_int(w), _to_int(h)
+        if w <= 0 or h <= 0:
+            return
+        if y + h <= 0 or y >= self.HEIGHT or x + w <= 0 or x >= self.WIDTH:
+            return
+        rad = max(0, min(_to_int(r, 8), w // 2, h // 2))
+        border_val = None if border is None else _to_color(border, WHITE)
+        self._cmds.append((y, y + h, 6, x, y, w, h, rad, _to_color(color, WHITE), bool(fill), border_val))
+        self._pending_flush = True
+
+    def gradient_v(self, x, y, w, h, color_top=SKY, color_bottom=CREAM, **kw):
+        """繪製垂直雙色漸層背景（覆蓋全螢幕時自動清除先前圖層防記憶體累積）"""
+        if "top_color" in kw and color_top == SKY:
+            color_top = kw["top_color"]
+        elif "c1" in kw and color_top == SKY:
+            color_top = kw["c1"]
+        if "bottom_color" in kw and color_bottom == CREAM:
+            color_bottom = kw["bottom_color"]
+        elif "c2" in kw and color_bottom == CREAM:
+            color_bottom = kw["c2"]
+        x, y, w, h = _to_int(x), _to_int(y), _to_int(w), _to_int(h)
+        if w <= 0 or h <= 0:
+            return
+        if y + h <= 0 or y >= self.HEIGHT or x + w <= 0 or x >= self.WIDTH:
+            return
+        if x <= 0 and y <= 0 and x + w >= self.WIDTH and y + h >= self.HEIGHT:
+            self._cmds = []
+            self._update_shake()
+        self._cmds.append((y, y + h, 7, x, y, w, h, _to_color(color_top, SKY), _to_color(color_bottom, CREAM)))
+        self._pending_flush = True
+
+    def bitmap(self, name, x=0, y=0, scale=1, flip_x=False, **kw):
+        """繪製內建或 AI SVG 自動編譯之全彩 RLE 掌機貼圖"""
+        if "flip" in kw and not flip_x:
+            flip_x = kw["flip"]
+        elif "mirror" in kw and not flip_x:
+            flip_x = kw["mirror"]
+        elif "flipx" in kw and not flip_x:
+            flip_x = kw["flipx"]
+        if "size" in kw and scale == 1:
+            scale = kw["size"]
+        key = str(name)
+        sc = max(1, min(4, _to_int(round(_to_float(scale, 1.0)), 1)))
+        dec = self._get_decoded_bitmap(key)
+        bw = (dec[0] * sc) if dec else (32 * sc)
+        bh = (dec[1] * sc) if dec else (32 * sc)
+        px = _to_int(x) + self._shake_dx
+        py = _to_int(y) + self._shake_dy
+        if py + bh <= 0 or py >= self.HEIGHT or px + bw <= 0 or px >= self.WIDTH:
+            return
+        self._cmds.append((py, py + bh, 8, key, px, py, sc, bool(flip_x)))
+        self._pending_flush = True
+
+    def asset(self, name, x=0, y=0, scale=1, flip_x=False, **kw):
+        """d.bitmap 的語意別名，統一繪製高畫質內建素材庫貼圖"""
+        self.bitmap(name, x, y, scale=scale, flip_x=flip_x, **kw)
+
+    def shadow(self, cx, cy, rx=13, ry=3, color=SLATE, **kw):
+        """在角色腳下繪製柔和接地橢圓陰影"""
+        if "r" in kw and rx == 13:
+            rx = _to_int(kw["r"], 13)
+            if "ry" not in kw and ry == 3:
+                ry = max(2, rx // 4)
+        elif "radius" in kw and rx == 13:
+            rx = _to_int(kw["radius"], 13)
+            if "ry" not in kw and ry == 3:
+                ry = max(2, rx // 4)
+        if "w" in kw and rx == 13:
+            rx = max(4, _to_int(kw["w"], 26) // 2)
+        if "h" in kw and ry == 3:
+            ry = max(1, _to_int(kw["h"], 6) // 2)
+        cx, cy = _to_int(cx) + self._shake_dx, _to_int(cy) + self._shake_dy
+        rx, ry = max(4, _to_int(rx, 13)), max(1, _to_int(ry, 3))
+        col = _to_color(color, SLATE)
+        for dy in range(-ry, ry + 1):
+            span = int(rx * ((1.0 - (dy * dy) / max(1, ry * ry + 0.5)) ** 0.5))
+            if span > 0:
+                self.line(cx - span, cy + dy, cx + span, cy + dy, col)
+
+    def fx_burst(self, cx, cy, progress=0.45, color=GOLD, count=8, radius=24, **kw):
+        """繪製隨 progress (0.0~1.0) 放射綻放的撞擊火花與星芒粒子"""
+        import math
+        if "t" in kw:
+            progress = kw["t"]
+        elif "p" in kw:
+            progress = kw["p"]
+        if "r" in kw and radius == 24:
+            radius = kw["r"]
+        elif "size" in kw and radius == 24:
+            radius = kw["size"]
+        if "n" in kw and count == 8:
+            count = kw["n"]
+        elif "particles" in kw and count == 8:
+            count = kw["particles"]
+        # 防呆：若將 color 誤傳在第 3 位置參數 progress (如 d.fx_burst(x, y, passport.GOLD))
+        if not isinstance(progress, bool) and isinstance(progress, int) and progress > 1 and color == GOLD:
+            color = progress
+            progress = 0.45
+        p = max(0.0, min(1.0, _to_float(progress, 0.45)))
+        if p < 0.0 or p >= 1.0:
+            return
+        if p == 0.0:
+            p = 0.05
+        cx, cy = _to_int(cx) + self._shake_dx, _to_int(cy) + self._shake_dy
+        n = max(4, min(12, _to_int(count, 8)))
+        rad = int(max(4, _to_float(radius, 24)) * p)
+        col = _to_color(color, GOLD)
+        sz = 4 if p < 0.5 else 2
+        for i in range(n):
+            ang = (6.28318 * i) / n + p * 0.5
+            px = cx + int(math.cos(ang) * rad) - sz // 2
+            py = cy + int(math.sin(ang) * rad) - sz // 2
+            self.rect(px, py, sz, sz, WHITE if (i % 2 == 0 and p < 0.35) else col, fill=True)
+
+    def float_text(self, text_str, cx, cy, progress=0.35, color=GOLD, **kw):
+        """繪製帶深色描邊陰影的向上飄浮得分／提示文字 (+10!, KO!)"""
+        if "t" in kw:
+            progress = kw["t"]
+        elif "p" in kw:
+            progress = kw["p"]
+        # 防呆：若將 color 誤傳在第 4 位置參數 progress
+        if not isinstance(progress, bool) and isinstance(progress, int) and progress > 1 and color == GOLD:
+            color = progress
+            progress = 0.35
+        p = max(0.0, min(1.0, _to_float(progress, 0.35)))
+        if p < 0.0 or p >= 1.0:
+            return
+        dy = int(-24 * p)
+        txt = str(text_str)
+        w, _ = self._text_metrics(txt, 0)
+        x = max(2, min(self.WIDTH - w - 2, _to_int(cx) - w // 2 + self._shake_dx))
+        y = max(2, _to_int(cy) + dy + self._shake_dy)
+        col = _to_color(color, GOLD)
+        self.text(txt, x + 1, y + 1, BROWN, size=0)
+        self.text(txt, x, y, col, size=0)
+
+    def scene(self, theme="meadow", scroll=0, top_y=26, height=294, **kw):
+        """繪製多層視差動態商業遊戲舞台 (meadow/castle/space/dungeon/ocean/night)"""
+        if scroll == 0:
+            if "scroll_x" in kw:
+                scroll = kw["scroll_x"]
+            elif "offset" in kw:
+                scroll = kw["offset"]
+            elif "x" in kw:
+                scroll = kw["x"]
+        if top_y == 26 and "y" in kw:
+            top_y = kw["y"]
+        if height == 294 and "h" in kw:
+            height = kw["h"]
+        th = str(theme or "meadow").lower()
+        ty = _to_int(top_y, 26)
+        sh = max(60, _to_int(height, 294))
+        sx = _to_int(scroll, 0)
+        dx = self._shake_dx
+        dy = self._shake_dy
+        gy = ty + sh - 54
+
+        if th == "castle":
+            self.gradient_v(0, ty, self.WIDTH, sh - 54, SKY, CREAM)
+            # 遠景城堡輪廓與雲朵
+            for i in range(3):
+                cx = (i * 110 - (sx // 3) % 110) - 20 + dx
+                self.icon("cloud", cx, ty + 18 + (i % 2) * 14, color=WHITE, scale=3)
+            # 遠山城垛
+            base_x = -((sx // 2) % 60) + dx
+            for bx in range(base_x, self.WIDTH + 60, 60):
+                self.rect(bx, gy - 36 + dy, 44, 36, LIGHT_GRAY, fill=True)
+                self.rect(bx + 6, gy - 46 + dy, 10, 10, LIGHT_GRAY, fill=True)
+                self.rect(bx + 28, gy - 46 + dy, 10, 10, LIGHT_GRAY, fill=True)
+                self.rect(bx + 18, gy - 26 + dy, 8, 12, SLATE, fill=True)
+            self.rect(0, gy + dy, self.WIDTH, 8, MINT, fill=True)
+            self.rect(0, gy + 8 + dy, self.WIDTH, 48, BROWN, fill=True)
+            for tx in range(-((sx) % 32) + dx, self.WIDTH + 32, 32):
+                self.line(tx, gy + 8 + dy, tx, gy + 54 + dy, SLATE)
+        elif th == "space":
+            self.gradient_v(0, ty, self.WIDTH, sh, BLACK, DARK_BLUE)
+            for i in range(14):
+                st_x = (i * 53 + 17) % self.WIDTH
+                st_y = ty + ((i * 37 + sx * (1 + i % 2)) % max(40, sh - 12))
+                self.rect(st_x, st_y, 2 if i % 3 == 0 else 1, 2 if i % 3 == 0 else 1, GOLD if i % 4 == 0 else LIGHT_GRAY, fill=True)
+            # 遠景星球
+            self.circle(188 + dx, ty + 48 + dy, 20, PURPLE, fill=True)
+            self.circle(182 + dx, ty + 42 + dy, 6, SOFT_PINK, fill=True)
+            self.line(160 + dx, ty + 54 + dy, 216 + dx, ty + 42 + dy, GOLD)
+        elif th == "dungeon":
+            self.gradient_v(0, ty, self.WIDTH, sh - 48, NAVY, DARK_GRAY)
+            for bx in range(-((sx // 2) % 48) + dx, self.WIDTH + 48, 48):
+                self.rect(bx + 12, ty + 14 + dy, 12, 18, ORANGE, fill=True)
+                self.circle(bx + 18, ty + 10 + dy, 5, GOLD, fill=True)
+            self.rect(0, gy + dy, self.WIDTH, 56, SLATE, fill=True)
+            self.line(0, gy + dy, self.WIDTH - 1, gy + dy, LIGHT_GRAY)
+            for tx in range(-(sx % 24) + dx, self.WIDTH + 24, 24):
+                self.line(tx, gy + dy, tx, gy + 54 + dy, DARK_GRAY)
+        elif th == "ocean":
+            self.gradient_v(0, ty, self.WIDTH, sh - 60, SKY, CREAM)
+            self.circle(46 + dx, ty + 34 + dy, 16, GOLD, fill=True)
+            self.rect(0, gy - 12 + dy, self.WIDTH, 66, BLUE, fill=True)
+            for wx in range(-(sx % 30) + dx, self.WIDTH + 30, 30):
+                self.round_rect(wx, gy - 16 + dy, 26, 8, 4, CYAN, fill=True)
+        elif th == "night":
+            self.gradient_v(0, ty, self.WIDTH, sh - 52, DARK_BLUE, INDIGO)
+            self.circle(192 + dx, ty + 36 + dy, 15, YELLOW, fill=True)
+            self.circle(198 + dx, ty + 32 + dy, 12, DARK_BLUE, fill=True)
+            for i in range(10):
+                self.pixel((i * 41 + 11) % self.WIDTH, ty + 12 + (i * 23) % 130, WHITE)
+            self.rect(0, gy + dy, self.WIDTH, 54, DARK_GREEN, fill=True)
+        else:
+            # 預設 meadow 草原舞台
+            self.gradient_v(0, ty, self.WIDTH, sh - 54, SKY, CREAM)
+            for i in range(3):
+                cx = (i * 100 - (sx // 3) % 100) - 10 + dx
+                self.icon("cloud", cx, ty + 18 + (i % 2) * 16, color=WHITE, scale=3)
+            # 遠景圓丘
+            for hx in range(-((sx // 2) % 90) + dx, self.WIDTH + 90, 90):
+                self.round_rect(hx, gy - 26 + dy, 84, 34, 16, MINT, fill=True)
+            self.rect(0, gy + dy, self.WIDTH, 9, GREEN, fill=True)
+            self.line(0, gy + dy, self.WIDTH - 1, gy + dy, DARK_GREEN)
+            self.rect(0, gy + 9 + dy, self.WIDTH, 47, PEACH, fill=True)
+            for gx in range(-(sx % 24) + dx, self.WIDTH + 24, 24):
+                self.rect(gx + 4, gy + 16 + dy, 8, 4, ORANGE, fill=True)
+
+    def progress_bar(self, x, y, w, h, value=0, max_val=100, fill_color=GREEN, bg_color=DARK_GRAY, border_color=WHITE, **kw):
+        """繪製圓角進度條／血條／音量條"""
+        if "val" in kw and value == 0:
+            value = kw["val"]
+        elif "current" in kw and value == 0:
+            value = kw["current"]
+        if "max_value" in kw and max_val == 100:
+            max_val = kw["max_value"]
+        elif "max" in kw and max_val == 100:
+            max_val = kw["max"]
+        if fill_color == GREEN:
+            if "color" in kw:
+                fill_color = kw["color"]
+            elif "fg_color" in kw:
+                fill_color = kw["fg_color"]
+            elif "bar_color" in kw:
+                fill_color = kw["bar_color"]
+        if "bg" in kw and bg_color == DARK_GRAY:
+            bg_color = kw["bg"]
+        if border_color == WHITE:
+            if "border" in kw:
+                border_color = kw["border"]
+            elif "outline" in kw:
+                border_color = kw["outline"]
+        x, y, w, h = _to_int(x), _to_int(y), _to_int(w), _to_int(h)
+        if w <= 4 or h <= 4:
+            return
+        r = min(4, h // 2)
+        self.round_rect(x, y, w, h, r, _to_color(bg_color, DARK_GRAY), fill=True, border=None if border_color is None else _to_color(border_color, WHITE))
+        mv = max(1.0, _to_float(max_val, 100.0))
+        ratio = max(0.0, min(1.0, _to_float(value, 0.0) / mv))
+        inner_w = int((w - 4) * ratio)
+        if inner_w > 0:
+            self.round_rect(x + 2, y + 2, inner_w, h - 4, max(1, r - 1), _to_color(fill_color, GREEN), fill=True)
+
+    def hud_bar(self, left_text="", right_text="", hearts=None, max_hearts=3, bg=DARK_BLUE, text_color=WHITE, show_battery=False, **kw):
+        """繪製頂部 26px 掌機狀態列（支援左側文字／愛心、右側文字／電量圖示）"""
+        if not left_text:
+            left_text = kw.get("left", kw.get("title", kw.get("score_text", "")))
+        if not right_text and "right" in kw:
+            right_text = kw["right"]
+        if hearts is None:
+            hearts = kw.get("lives", kw.get("hp"))
+        if max_hearts == 3:
+            if "max_lives" in kw:
+                max_hearts = kw["max_lives"]
+            elif "max_hp" in kw:
+                max_hearts = kw["max_hp"]
+        if bg == DARK_BLUE:
+            if "bg_color" in kw:
+                bg = kw["bg_color"]
+            elif "color" in kw:
+                bg = kw["color"]
+        if text_color == WHITE:
+            if "fg" in kw:
+                text_color = kw["fg"]
+            elif "fg_color" in kw:
+                text_color = kw["fg_color"]
+        if not show_battery and "battery" in kw:
+            show_battery = bool(kw["battery"])
+        self.rect(0, 0, self.WIDTH, 26, _to_color(bg, DARK_BLUE), fill=True)
+        self.line(0, 26, self.WIDTH - 1, 26, LIGHT_GRAY)
+        lx = 6
+        if hearts is not None:
+            mh = max(1, min(5, _to_int(max_hearts, 3)))
+            cur_h = max(0, min(mh, _to_int(hearts, mh)))
+            for i in range(mh):
+                self.icon("heart" if i < cur_h else "heart_empty", lx, 5, scale=2)
+                lx += 18
+        if left_text:
+            self.text(str(left_text), lx, 7, _to_color(text_color, WHITE), size=0)
+        rx_end = self.WIDTH - 6
+        if show_battery:
+            self.icon("battery", rx_end - 16, 6, color=MINT, scale=2)
+            rx_end -= 20
+        if right_text:
+            rw, _ = self._text_metrics(right_text, 0)
+            self.text(str(right_text), max(lx + 4, rx_end - rw), 7, GOLD, size=0)
+
+    def _resolve_font_mode(self, size):
+        """將 size 參數統一對映至 (點陣高度px, 放大倍率)"""
+        s = _resolve_size(size, 1)
+        if s in (0, 12):
+            return 12, 1
+        if s in (1, 16):
+            return 16, 1
+        if s in (2, 24):
+            return 24, 1
+        return 16, max(1, s)
+
+    def _text_metrics(self, text_str, size):
+        """統一計算字元寬度，確保 12 / 16 / 24px 中英混排置中與模擬器完全一致"""
+        px, mul = self._resolve_font_mode(size)
+        txt = str(text_str)
+        if px == 12:
+            cjk_w, ascii_w = 12, 6
+        elif px == 24:
+            cjk_w, ascii_w = 24, 12
+        else:
+            cjk_w = 16 * mul
+            ascii_w = 7 * mul if mul == 1 else 6 * mul + 1
+        total_w = 0
+        for ch in txt:
+            total_w += cjk_w if ord(ch) > 127 else ascii_w
+        return total_w, px * mul
+
+    def text(self, text_str, x=0, y=0, color=WHITE, size=1, bg=None, **kw):
+        self._ensure_main_font()
+        # 防呆：相容 d.text(x, y, "文字", ...) 的參數顛倒寫法
+        if isinstance(text_str, (int, float)) and isinstance(x, (int, float)) and isinstance(y, str):
+            text_str, x, y = y, text_str, x
+        if size == 1:
+            if "scale" in kw:
+                size = kw["scale"]
+            elif "font_size" in kw:
+                size = kw["font_size"]
+        if bg is None and "bg_color" in kw:
+            bg = kw["bg_color"]
+        if text_str is None:
+            return
+        txt = str(text_str)
+        if not txt:
+            return
+        px, mul = self._resolve_font_mode(size)
+        x, y = _to_int(x), _to_int(y)
+        h = px * mul
+        if y + h <= 0 or y >= self.HEIGHT:
+            return
+        bg_val = None if bg is None else _to_color(bg, BLACK)
+        self._cmds.append((y, y + h, 4, txt, x, y, _to_color(color, WHITE), px, mul, bg_val))
+        self._pending_flush = True
+
+    def text_center(self, text_str, y=0, color=WHITE, size=1, bg=None, **kw):
+        if size == 1:
+            if "scale" in kw:
+                size = kw["scale"]
+            elif "font_size" in kw:
+                size = kw["font_size"]
+        if bg is None and "bg_color" in kw:
+            bg = kw["bg_color"]
+        if text_str is None:
+            return
+        w, _ = self._text_metrics(text_str, size)
+        x = max(0, (self.WIDTH - w) // 2)
+        self.text(text_str, x, y, color, size=size, bg=bg)
+
+    def _fb_draw_bitmap_2b(self, fb, y0, band_end, raw, rows, cx, y, col_be, mul):
+        for row in range(rows):
+            ry = y + row * mul
+            if ry + mul <= y0 or ry >= band_end:
+                continue
+            bits = (raw[row * 2] << 8) | raw[row * 2 + 1]
+            if bits == 0:
+                continue
+            col = 0
+            while col < rows:
+                if bits & (0x8000 >> col):
+                    span = 1
+                    while col + span < rows and (bits & (0x8000 >> (col + span))):
+                        span += 1
+                    if mul == 1:
+                        fb.hline(cx + col, ry - y0, span, col_be)
+                    else:
+                        fb.fill_rect(cx + col * mul, ry - y0, span * mul, mul, col_be)
+                    col += span
+                else:
+                    col += 1
+
+    def _fb_draw_bitmap_24(self, fb, y0, band_end, raw, cx, y, col_be):
+        for row in range(24):
+            ry = y + row
+            if ry < y0 or ry >= band_end:
+                continue
+            base = row * 3
+            bits = (raw[base] << 16) | (raw[base + 1] << 8) | raw[base + 2]
+            if bits == 0:
+                continue
+            col = 0
+            while col < 24:
+                if bits & (1 << (23 - col)):
+                    span = 1
+                    while col + span < 24 and (bits & (1 << (23 - (col + span)))):
+                        span += 1
+                    fb.hline(cx + col, ry - y0, span, col_be)
+                    col += span
+                else:
+                    col += 1
+
+    def _fb_draw_text(self, fb, y0, txt, x, y, col_be, px, mul, bg_be):
+        has_cjk = any(ord(c) > 127 for c in txt)
+        if px == 12:
+            cjk_adv, ascii_adv = 12, 6
+        elif px == 24:
+            cjk_adv, ascii_adv = 24, 12
+        else:
+            cjk_adv = 16 * mul
+            ascii_adv = 7 * mul if mul == 1 else 6 * mul + 1
+
+        cx = x
+        band_end = y0 + _BAND_H
+        for ch in txt:
+            if ord(ch) > 127:
+                if bg_be is not None:
+                    bg_y0 = y0 if y < y0 else y
+                    bg_y1 = band_end if y + px * mul > band_end else y + px * mul
+                    if bg_y1 > bg_y0:
+                        fb.fill_rect(cx, bg_y0 - y0, cjk_adv, bg_y1 - bg_y0, bg_be)
+                raw, actual_px = self._get_glyph_bytes(ch, px)
+                if raw:
+                    if actual_px == 24:
+                        self._fb_draw_bitmap_24(fb, y0, band_end, raw, cx, y, col_be)
+                    elif actual_px == 12:
+                        self._fb_draw_bitmap_2b(fb, y0, band_end, raw, 12, cx, y, col_be, 1)
+                    elif px == 24:
+                        # 若 24px 缺該字元，從 16px 約 1.5 倍放大
+                        for row in range(16):
+                            ry = y + (row * 3) // 2
+                            rh = ((row + 1) * 3) // 2 - (row * 3) // 2
+                            if ry + rh <= y0 or ry >= band_end:
+                                continue
+                            bits = (raw[row * 2] << 8) | raw[row * 2 + 1]
+                            if bits == 0:
+                                continue
+                            sy0 = y0 if ry < y0 else ry
+                            sy1 = band_end if ry + rh > band_end else ry + rh
+                            for col in range(16):
+                                if bits & (0x8000 >> col):
+                                    px0 = cx + (col * 3) // 2
+                                    pw = ((col + 1) * 3) // 2 - (col * 3) // 2
+                                    fb.fill_rect(px0, sy0 - y0, pw, sy1 - sy0, col_be)
+                    else:
+                        self._fb_draw_bitmap_2b(fb, y0, band_end, raw, 16, cx, y, col_be, mul)
+                else:
+                    # 缺字方框也裁切至目前 32px 條帶範圍，防止跨條帶出現負座標
+                    bx = cx + 1
+                    by = y + 1
+                    bw = max(6, cjk_adv - 2)
+                    bh = max(6, px * mul - 2)
+                    sy0 = y0 if by < y0 else by
+                    sy1 = band_end if by + bh > band_end else by + bh
+                    if sy1 > sy0:
+                        fb.fill_rect(bx, sy0 - y0, bw, 1, col_be) if by >= y0 else None
+                        if by + bh - 1 >= y0 and by + bh - 1 < band_end:
+                            fb.fill_rect(bx, by + bh - 1 - y0, bw, 1, col_be)
+                        fb.fill_rect(bx, sy0 - y0, 1, sy1 - sy0, col_be)
+                        fb.fill_rect(bx + bw - 1, sy0 - y0, 1, sy1 - sy0, col_be)
+                cx += cjk_adv
+            else:
+                up = ch.upper()
+                cols = self._lcd._FONT.get(up) if self._lcd else None
+                if cols is None:
+                    cols = self._extra_ascii.get(ch)
+                if px == 12:
+                    xscale, yscale, y_off = 1, 1, 2
+                elif px == 24:
+                    xscale, yscale, y_off = 2, 3, 2
+                else:
+                    xscale = mul
+                    yscale = (2 if has_cjk else 1) * mul
+                    y_off = 1 if (has_cjk and mul == 1) else 0
+                if bg_be is not None:
+                    by0 = y + y_off
+                    by1 = by0 + 7 * yscale
+                    sy0 = y0 if by0 < y0 else by0
+                    sy1 = band_end if by1 > band_end else by1
+                    if sy1 > sy0:
+                        fb.fill_rect(cx, sy0 - y0, ascii_adv, sy1 - sy0, bg_be)
+                if cols:
+                    for ci, cbits in enumerate(cols):
+                        if cbits == 0:
+                            continue
+                        px_x = cx + ci * xscale
+                        for ri in range(7):
+                            if cbits & (1 << ri):
+                                ry = y + y_off + ri * yscale
+                                if ry + yscale <= y0 or ry >= band_end:
+                                    continue
+                                if xscale == 1 and yscale == 1:
+                                    fb.pixel(px_x, ry - y0, col_be)
+                                else:
+                                    fb.fill_rect(px_x, ry - y0, xscale, yscale, col_be)
+                cx += ascii_adv
+
+    def _fb_draw_cmd(self, fb, y0, cmd):
+        op = cmd[2]
+        band_end = y0 + _BAND_H
+        if op == 0:  # pixel
+            fb.pixel(cmd[3], cmd[4] - y0, _be565(cmd[5]))
+        elif op == 1:  # rect
+            rx, ry, rw, rh, col_be, fill = cmd[3], cmd[4], cmd[5], cmd[6], _be565(cmd[7]), cmd[8]
+            if fill:
+                sy0 = y0 if ry < y0 else ry
+                sy1 = band_end if ry + rh > band_end else ry + rh
+                sx0 = 0 if rx < 0 else rx
+                sx1 = self.WIDTH if rx + rw > self.WIDTH else rx + rw
+                if sy1 > sy0 and sx1 > sx0:
+                    fb.fill_rect(sx0, sy0 - y0, sx1 - sx0, sy1 - sy0, col_be)
+            else:
+                if ry >= y0 and ry < band_end:
+                    sx0 = 0 if rx < 0 else rx
+                    sx1 = self.WIDTH if rx + rw > self.WIDTH else rx + rw
+                    if sx1 > sx0:
+                        fb.hline(sx0, ry - y0, sx1 - sx0, col_be)
+                by = ry + rh - 1
+                if rh > 1 and by >= y0 and by < band_end:
+                    sx0 = 0 if rx < 0 else rx
+                    sx1 = self.WIDTH if rx + rw > self.WIDTH else rx + rw
+                    if sx1 > sx0:
+                        fb.hline(sx0, by - y0, sx1 - sx0, col_be)
+                sy0 = y0 if ry < y0 else ry
+                sy1 = band_end if ry + rh > band_end else ry + rh
+                if sy1 > sy0:
+                    if 0 <= rx < self.WIDTH:
+                        fb.fill_rect(rx, sy0 - y0, 1, sy1 - sy0, col_be)
+                    ex = rx + rw - 1
+                    if rw > 1 and 0 <= ex < self.WIDTH:
+                        fb.fill_rect(ex, sy0 - y0, 1, sy1 - sy0, col_be)
+        elif op == 2:  # line
+            fb.line(cmd[3], cmd[4] - y0, cmd[5], cmd[6] - y0, _be565(cmd[7]))
+        elif op == 3:  # circle
+            cx, cy, r, col_be, fill = cmd[3], cmd[4] - y0, cmd[5], _be565(cmd[6]), cmd[7]
+            if hasattr(fb, "ellipse"):
+                fb.ellipse(cx, cy, r, r, col_be, fill)
+            elif fill:
+                for dy in range(-r, r + 1):
+                    py = cy + dy
+                    if 0 <= py < _BAND_H:
+                        dx = int((r * r - dy * dy) ** 0.5)
+                        fb.hline(cx - dx, py, dx * 2 + 1, col_be)
+        elif op == 4:  # text
+            bg_be = None if cmd[9] is None else _be565(cmd[9])
+            self._fb_draw_text(fb, y0, cmd[3], cmd[4], cmd[5], _be565(cmd[6]), cmd[7], cmd[8], bg_be)
+        elif op == 5:  # sprite (RLE spans)
+            sx, sy, sc, rle = cmd[3], cmd[4], cmd[5], cmd[6]
+            for ri, ci, run, col565 in rle:
+                py = sy + ri * sc
+                if py + sc <= y0 or py >= band_end:
+                    continue
+                px0 = sx + ci * sc
+                pw = run * sc
+                if px0 + pw <= 0 or px0 >= self.WIDTH:
+                    continue
+                clip_x = 0 if px0 < 0 else px0
+                clip_w = min(self.WIDTH, px0 + pw) - clip_x
+                sy0 = y0 if py < y0 else py
+                sy1 = band_end if py + sc > band_end else py + sc
+                col_be = _be565(col565)
+                if sy1 - sy0 == 1:
+                    fb.hline(clip_x, sy0 - y0, clip_w, col_be)
+                else:
+                    fb.fill_rect(clip_x, sy0 - y0, clip_w, sy1 - sy0, col_be)
+        elif op == 6:  # round_rect
+            rx, ry, rw, rh, rad, col565, fill, border = cmd[3], cmd[4], cmd[5], cmd[6], cmd[7], cmd[8], cmd[9], cmd[10]
+            col_be = _be565(col565)
+            b_be = None if border is None else _be565(border)
+            y_start = y0 if ry < y0 else ry
+            y_stop = band_end if ry + rh > band_end else ry + rh
+            for py in range(y_start, y_stop):
+                dy_idx = py - ry
+                inset = _round_inset(dy_idx, rh, rad)
+                span_x = rx + inset
+                span_w = rw - 2 * inset
+                if span_w <= 0:
+                    continue
+                if fill:
+                    fb.hline(span_x, py - y0, span_w, col_be)
+                if not fill or b_be is not None:
+                    edge_be = b_be if b_be is not None else col_be
+                    if dy_idx == 0 or dy_idx == rh - 1:
+                        fb.hline(span_x, py - y0, span_w, edge_be)
+                    elif dy_idx < rad or dy_idx >= rh - rad:
+                        prev_i = _round_inset(dy_idx - 1, rh, rad) if dy_idx < rad else _round_inset(dy_idx + 1, rh, rad)
+                        thick = max(1, abs(prev_i - inset))
+                        fb.hline(span_x, py - y0, min(thick, span_w), edge_be)
+                        fb.hline(span_x + span_w - min(thick, span_w), py - y0, min(thick, span_w), edge_be)
+                    else:
+                        fb.pixel(span_x, py - y0, edge_be)
+                        fb.pixel(span_x + span_w - 1, py - y0, edge_be)
+        elif op == 7:  # gradient_v
+            gx, gy, gw, gh, c_top, c_bot = cmd[3], cmd[4], cmd[5], cmd[6], cmd[7], cmd[8]
+            r1, g1, b1 = (c_top >> 11) & 0x1F, (c_top >> 5) & 0x3F, c_top & 0x1F
+            r2, g2, b2 = (c_bot >> 11) & 0x1F, (c_bot >> 5) & 0x3F, c_bot & 0x1F
+            denom = max(1, gh - 1)
+            y_start = y0 if gy < y0 else gy
+            y_stop = band_end if gy + gh > band_end else gy + gh
+            for py in range(y_start, y_stop):
+                t_num = py - gy
+                rr = r1 + ((r2 - r1) * t_num) // denom
+                gg = g1 + ((g2 - g1) * t_num) // denom
+                bb = b1 + ((b2 - b1) * t_num) // denom
+                fb.hline(gx, py - y0, gw, _be565((rr << 11) | (gg << 5) | bb))
+        elif op == 8:  # bitmap / asset (RLE 全彩掌機貼圖)
+            key, bx, by, sc, flip_x = cmd[3], cmd[4], cmd[5], cmd[6], cmd[7]
+            dec = self._get_decoded_bitmap(key)
+            if dec is None:
+                # 找不到貼圖時安全畫一個小菱形佔位不中斷程式
+                cy_loc = by + 16 * sc - y0
+                if 0 <= cy_loc < _BAND_H and 0 <= bx + 16 * sc < self.WIDTH:
+                    fb.rect(max(0, bx + 8), max(0, cy_loc - 6), 12, 12, _be565(GOLD))
+                return
+            w, h, pal_be, rows = dec
+            for ri in range(h):
+                py = by + ri * sc
+                if py + sc <= y0 or py >= band_end:
+                    continue
+                sy0 = y0 if py < y0 else py
+                sy1 = band_end if py + sc > band_end else py + sc
+                row_bytes = rows[ri]
+                col = 0
+                for b in row_bytes:
+                    run = (b >> 5) + 1
+                    cidx = b & 0x1F
+                    if cidx != 0:
+                        col_be = pal_be[cidx]
+                        px0 = (bx + (w - col - run) * sc) if flip_x else (bx + col * sc)
+                        pw = run * sc
+                        if px0 + pw > 0 and px0 < self.WIDTH:
+                            clip_x = 0 if px0 < 0 else px0
+                            clip_w = min(self.WIDTH, px0 + pw) - clip_x
+                            if sy1 - sy0 == 1:
+                                fb.hline(clip_x, sy0 - y0, clip_w, col_be)
+                            else:
+                                fb.fill_rect(clip_x, sy0 - y0, clip_w, sy1 - sy0, col_be)
+                    col += run
+
+    def show(self):
+        """只重繪有變動的 32px 條帶並整塊送進 ST7789，徹底消除閃爍並大幅提升 FPS"""
+        self._pending_flush = False
+        if not self._lcd or self._fb is None:
+            return
+        fb = self._fb
+        bg_be = _be565(self._bg)
+        cmds = self._cmds
+
+        for band_idx in range(_NUM_BANDS):
+            buttons.sample()
+            y0 = band_idx * _BAND_H
+            y1 = y0 + _BAND_H
+            band_cmds = [c for c in cmds if c[1] > y0 and c[0] < y1]
+            sig = (self._bg, tuple(band_cmds))
+            if sig == self._last_band_sigs[band_idx]:
+                continue
+            fb.fill(bg_be)
+            for cmd in band_cmds:
+                self._fb_draw_cmd(fb, y0, cmd)
+            self._lcd.blit(self._band_buf, 0, y0, self.WIDTH, _BAND_H)
+            self._last_band_sigs[band_idx] = sig
+
+
+class Buttons:
+    """GPIO0 三鍵電阻分壓高頻取樣與事件佇列（支援短按、長按與 3 秒熱點切換）"""
+
+    def __init__(self):
+        if ADC and Pin:
+            self._adc = ADC(Pin(0))
+            self._adc.atten(ADC.ATTN_11DB)
+        else:
+            self._adc = None
+        self._last_key = ""
+        self._press_ms = 0
+        self._long_fired = False
+        self._events = []
+
+    def read_raw(self):
+        if not self._adc:
+            return ""
+        # 連續採樣 3 次取平均 mV，降低電源雜訊造成誤判或漏鍵
+        total = 0
+        has_uv = hasattr(self._adc, "read_uv")
+        for _ in range(3):
+            total += (self._adc.read_uv() // 1000) if has_uv else ((self._adc.read() * 3100) // 4095)
+        mv = total // 3
+        if mv < 150:
+            return "UP"
+        if mv < 447:
+            return "DOWN"
+        if mv < 1900:
+            return "OK"
+        return ""
+
+    def sample(self):
+        """高頻輪詢並排入事件佇列，確保渲染中不會漏掉任何短按"""
+        key = self.read_raw()
+        now = time.ticks_ms()
+        if key and not self._last_key:
+            self._last_key = key
+            self._press_ms = now
+            self._long_fired = False
+            self._events.append((key, "press"))
+        elif key and key == self._last_key:
+            held = time.ticks_diff(now, self._press_ms)
+            if not self._long_fired and held >= 650:
+                self._long_fired = True
+                self._events.append((key, "long"))
+            if key == "OK" and held >= 3000:
+                import captive_portal
+                captive_portal.start(reason="已長按 OK 進入無線傳檔模式")
+        elif not key and self._last_key:
+            self._last_key = ""
+            self._long_fired = False
+
+    def poll(self):
+        self.sample()
+        if self._events:
+            return self._events.pop(0)
+        return (None, None)
+
+
+_SFX_PRESETS = {
+    "click": ("beep", 880, 35),
+    "jump": ("sweep", 320, 760, 120),
+    "coin": ("melody", ((988, 60), (1319, 110))),
+    "hit": ("sweep", 420, 140, 150),
+    "gameover": ("melody", ((440, 110), (349, 110), (262, 200))),
+    "win": ("melody", ((523, 80), (659, 80), (784, 80), (1046, 180))),
+    "start": ("melody", ((523, 70), (784, 110))),
+    "powerup": ("sweep", 440, 1180, 180),
+}
+
+
+class Audio:
+    """ES8311 + 單例 I2S(0) 合成方波蜂鳴、滑音掃頻與復古音效"""
+
+    def __init__(self):
+        self._muted = False
+        self._ready = False
+        self._codec = None
+        self._tx = None
+        self._silence = b"\x00" * 256
+        self._bgm_notes = []
+        self._bgm_idx = 0
+        self._bgm_tempo_ms = 220
+        self._bgm_loop = True
+        self._bgm_next_ms = 0
+        self._bgm_active = False
+        try:
+            if ES8311 is not None:
+                self._codec = ES8311()
+                self._codec.configure_slave()
+                self._ready = True
+        except Exception:
+            self._ready = False
+
+    def release(self):
+        """安全釋放 TX 通道，供麥克風 RX 輪流共用 I2S(0)"""
+        if self._tx is not None:
+            try:
+                self._tx.deinit()
+            except Exception:
+                pass
+            self._tx = None
+
+    def _ensure_tx(self):
+        if self._tx is not None:
+            return self._tx
+        if not self._ready or I2S is None or Pin is None:
+            return None
+        mic.release()
+        self._tx = I2S(
+            0, sck=Pin(5), ws=Pin(3), sd=Pin(2), mck=Pin(6),
+            mode=I2S.TX, bits=16, format=I2S.MONO, rate=16000, ibuf=2048
+        )
+        return self._tx
+
+    def _write_tone(self, tx, freq, ms):
+        import struct
+        rate = 16000
+        f = max(80, min(4000, int(freq)))
+        half_period = max(2, rate // (2 * f))
+        period_bytes = bytearray(half_period * 4)
+        for i in range(half_period):
+            struct.pack_into("<h", period_bytes, i * 2, 4800)
+            struct.pack_into("<h", period_bytes, (half_period + i) * 2, -4800)
+        total_samples = max(64, int(rate * max(15, min(500, int(ms))) / 1000))
+        repeats = max(1, total_samples // (half_period * 2))
+        for _ in range(repeats):
+            tx.write(period_bytes)
+
+    def mute(self, value=True):
+        self._muted = bool(value)
+
+    def beep(self, freq=880, ms=120, **kw):
+        if "duration" in kw and ms == 120:
+            ms = kw["duration"]
+        if self._muted or not self._ready:
+            return
+        try:
+            tx = self._ensure_tx()
+            if tx is None:
+                return
+            self._write_tone(tx, _to_int(freq, 880), _to_int(ms, 120))
+            tx.write(self._silence)
+        except Exception:
+            pass
+
+    def sweep(self, hz_start=440, hz_end=880, ms=120, **kw):
+        """線性掃頻滑音（適合跳躍、受傷與升級音效）"""
+        if "duration" in kw and ms == 120:
+            ms = kw["duration"]
+        if self._muted or not self._ready:
+            return
+        try:
+            tx = self._ensure_tx()
+            if tx is None:
+                return
+            steps = 8
+            seg_ms = max(15, _to_int(ms, 120) // steps)
+            f0, f1 = _to_int(hz_start, 440), _to_int(hz_end, 880)
+            for idx in range(steps):
+                cur_f = f0 + ((f1 - f0) * idx) // (steps - 1)
+                self._write_tone(tx, cur_f, seg_ms)
+            tx.write(self._silence)
+        except Exception:
+            pass
+
+    def play_melody(self, notes):
+        if not isinstance(notes, (tuple, list)):
+            return
+        for item in notes:
+            if isinstance(item, (tuple, list)) and len(item) >= 2:
+                f, d = _to_int(item[0], 0), max(10, _to_int(item[1], 80))
+                if f > 0:
+                    self.beep(f, d)
+                else:
+                    time.sleep_ms(d)
+
+    def sfx(self, name):
+        """播放內建復古掌機音效 (click/jump/coin/hit/gameover/win/start/powerup)"""
+        if not name:
+            return
+        preset = _SFX_PRESETS.get(str(name).lower())
+        if not preset:
+            return
+        kind = preset[0]
+        if kind == "beep":
+            self.beep(preset[1], preset[2])
+        elif kind == "sweep":
+            self.sweep(preset[1], preset[2], preset[3])
+        elif kind == "melody":
+            self.play_melody(preset[1])
+
+    def bgm_start(self, notes, tempo_ms=220, loop=True, **kw):
+        """非阻塞背景音樂播放器：接受 ((freq, beats), ...) 或頻率序列於主迴圈平滑節拍觸發"""
+        if "tempo" in kw and tempo_ms == 220:
+            tempo_ms = kw["tempo"]
+        if not isinstance(notes, (tuple, list)):
+            return
+        parsed = []
+        for item in notes:
+            if len(parsed) >= 64:
+                break
+            if isinstance(item, (tuple, list)) and len(item) >= 2:
+                f = max(0, _to_int(item[0], 0))
+                b = max(1, min(8, _to_int(item[1], 1)))
+                parsed.append((f, b))
+            else:
+                f = max(0, _to_int(item, 0))
+                parsed.append((f, 1))
+        if not parsed:
+            return
+        self._bgm_notes = parsed
+        self._bgm_idx = 0
+        self._bgm_tempo_ms = max(90, min(600, _to_int(tempo_ms, 220)))
+        self._bgm_loop = bool(loop)
+        self._bgm_next_ms = time.ticks_ms()
+        self._bgm_active = True
+
+    def bgm_stop(self):
+        """停止背景音樂播放"""
+        self._bgm_active = False
+
+    def _tick_bgm(self, now_ms):
+        """主迴圈輕量拍點推播（維持短脈衝避免拖慢螢幕 FPS）"""
+        if not self._bgm_active or self._muted or not self._ready or not self._bgm_notes:
+            return
+        if time.ticks_diff(now_ms, self._bgm_next_ms) < 0:
+            return
+        f, b = self._bgm_notes[self._bgm_idx]
+        if f > 0:
+            try:
+                tx = self._ensure_tx()
+                if tx is not None:
+                    self._write_tone(tx, f, min(36, self._bgm_tempo_ms // 3))
+                    tx.write(self._silence)
+            except Exception:
+                pass
+        self._bgm_next_ms = time.ticks_ms() + self._bgm_tempo_ms * b
+        self._bgm_idx += 1
+        if self._bgm_idx >= len(self._bgm_notes):
+            if self._bgm_loop:
+                self._bgm_idx = 0
+            else:
+                self._bgm_active = False
+
+
+class Mic:
+    """ES8311 + I2S(0) 麥克風即時音量偵測 (0~100)"""
+
+    def __init__(self):
+        self._rx = None
+        self._buf = bytearray(512)
+        self._smooth = 0
+
+    def release(self):
+        if self._rx is not None:
+            try:
+                self._rx.deinit()
+            except Exception:
+                pass
+            self._rx = None
+
+    def _ensure_rx(self):
+        if self._rx is not None:
+            return self._rx
+        if I2S is None or Pin is None:
+            return None
+        audio.release()
+        try:
+            if audio._codec is not None and hasattr(audio._codec, "enable_adc"):
+                audio._codec.enable_adc()
+        except Exception:
+            pass
+        self._rx = I2S(
+            0, sck=Pin(5), ws=Pin(3), sd=Pin(4), mck=Pin(6),
+            mode=I2S.RX, bits=16, format=I2S.MONO, rate=16000, ibuf=1024
+        )
+        return self._rx
+
+    def level(self):
+        """讀取當前環境音量並映射為 0~100 整數，供吹氣／喊叫互動遊戲使用"""
+        try:
+            rx = self._ensure_rx()
+            if rx is None:
+                return 0
+            nbytes = rx.readinto(self._buf)
+            if not nbytes or nbytes < 4:
+                return self._smooth
+            import struct
+            count = nbytes // 2
+            samples = struct.unpack_from("<%dh" % count, self._buf, 0)
+            dc = sum(samples) // count
+            avg_abs = sum(abs(s - dc) for s in samples) // count
+            raw_lvl = max(0, min(100, (avg_abs - 120) // 28))
+            self._smooth = (self._smooth * 2 + raw_lvl * 3) // 5
+            return self._smooth
+        except Exception:
+            return 0
+
+
+class Storage:
+    """簡易本機 JSON 鍵值存檔（供最高分與小寵物狀態保存）"""
+
+    PATH = "/app_data.json"
+
+    def _read_all(self):
+        try:
+            with open(self.PATH, "r") as f:
+                data = json.loads(f.read())
+                return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def get(self, key, default=None):
+        return self._read_all().get(str(key), default)
+
+    def set(self, key, value):
+        data = self._read_all()
+        data[str(key)] = value
+        try:
+            with open(self.PATH, "w") as f:
+                f.write(json.dumps(data))
+            return True
+        except Exception:
+            return False
+
+
+class System:
+    """系統電量與計時工具"""
+
+    def battery_percent(self):
+        try:
+            bus = I2C(0, scl=Pin(7), sda=Pin(10), freq=400_000)
+            soc_raw = int.from_bytes(bus.readfrom_mem(0x63, 0x04, 2), "big")
+            return max(0, min(100, int(soc_raw / 256)))
+        except Exception:
+            return 100
+
+    def ticks_ms(self):
+        return time.ticks_ms()
+
+    def sleep_ms(self, ms):
+        time.sleep_ms(int(ms))
+
+
+display = Display()
+buttons = Buttons()
+audio = Audio()
+mic = Mic()
+storage = Storage()
+system = System()
+
+
+def _clear_crash_flag():
+    try:
+        with open("/crash_state.json", "w") as f:
+            f.write('{"count":0,"last_error":""}')
+    except Exception:
+        pass
+
+
+def start(on_frame=None, on_button=None, fps=20):
+    """統一事件迴圈：排空佇列所有按鍵、驅動雙緩衝繪圖、定期 GC 與穩定後清除崩潰計數"""
+    display.reload_fonts()
+    interval = max(16, int(1000 / max(1, min(30, _to_int(fps, 20)))))
+    boot_at = time.ticks_ms()
+    last_frame = boot_at
+    cleared = False
+    frame_count = 0
+
+    while True:
+        now = time.ticks_ms()
+        if not cleared and time.ticks_diff(now, boot_at) >= 5000:
+            _clear_crash_flag()
+            cleared = True
+
+        buttons.sample()
+        while buttons._events:
+            btn, ev = buttons._events.pop(0)
+            if on_button is not None:
+                on_button(btn, ev)
+
+        dt = time.ticks_diff(now, last_frame)
+        if dt >= interval:
+            last_frame = now
+            if on_frame is not None:
+                on_frame(dt)
+            if display._pending_flush:
+                display.show()
+            frame_count += 1
+            if frame_count % 40 == 0:
+                gc.collect()
+
+        audio._tick_bgm(now)
+        time.sleep_ms(10)

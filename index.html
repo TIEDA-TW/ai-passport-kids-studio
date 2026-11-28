@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-Hant-TW">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
+    />
+    <meta name="theme-color" content="#0f172a" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="Passport工坊" />
+    <title>AI Passport 魔法工坊</title>
+    <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png" />
+    <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
+    <link rel="apple-touch-icon" sizes="180x180" href="./icons/apple-touch-icon.png" />
+  </head>
+  <body class="bg-slate-100 text-slate-900 antialiased selection:bg-indigo-200">
+    <div id="root">
+      <!-- 原生單機 App 啟動畫面（React 掛載後自動切換為主介面） -->
+      <div
+        style="height:100dvh;display:flex;flex-direction:column;align-items:center;justify-content:center;background:#0f172a;color:#f8fafc;font-family:system-ui,-apple-system,sans-serif;gap:14px;"
+      >
+        <img src="./icons/icon-192.png" alt="" width="76" height="76" style="border-radius:20px;box-shadow:0 12px 32px rgba(99,102,241,0.35);" />
+        <div style="font-size:17px;font-weight:800;letter-spacing:0.04em;">AI Passport 魔法工坊</div>
+        <div style="font-size:12px;color:#94a3b8;">正在啟動單機引擎...</div>
+      </div>
+    </div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

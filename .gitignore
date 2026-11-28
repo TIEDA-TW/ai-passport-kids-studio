@@ -1,0 +1,26 @@
+# 相依套件與建置產物
+node_modules/
+dist/
+dist-ssr/
+
+# 本地試跑輸出大檔與測試暫存
+generated-demo/
+scratch/
+*.local
+*.log
+
+# Python 快取
+__pycache__/
+*.py[cod]
+*$py.class
+
+# 環境變數與金鑰（嚴禁提交任何 API Key）
+.env
+.env.*
+!.env.example
+
+# 編輯器與系統暫存檔
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

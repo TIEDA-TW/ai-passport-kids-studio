@@ -1,0 +1,17 @@
+{
+  "name": "FoloToy AI Passport MicroPython Base",
+  "version": "v0.1.1",
+  "source": "https://github.com/FoloToy/ai-passport-micropython/releases/tag/v0.1.1",
+  "chip": "esp32c3",
+  "flashSize": 8388608,
+  "baseOffset": 0,
+  "vfsOffset": 3145728,
+  "vfsSize": 5242880,
+  "blockSize": 4096,
+  "pins": {
+    "lcd": { "sck": 8, "mosi": 9, "cs": 1, "dc": 20, "bl": 21, "width": 240, "height": 320 },
+    "buttonAdc": { "pin": 0, "upMaxMv": 150, "downMaxMv": 447, "okMaxMv": 1900 },
+    "i2c": { "scl": 7, "sda": 10, "es8311Addr": 24, "cw2017Addr": 99 },
+    "i2s": { "sck": 5, "ws": 3, "dout": 2, "din": 4, "mck": 6 }
+  }
+}
