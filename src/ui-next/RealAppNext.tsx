@@ -3,8 +3,9 @@ import { DatabaseZap, RotateCcw } from 'lucide-react';
 import { TimeMachinePanel } from '../components/TimeMachinePanel';
 import { BUILTIN_TEMPLATES } from '../data/templates';
 import { useStudioController, type OutputLocale, type StudioNotice } from '../hooks/useStudioController';
+import { getLatestVersionForProject } from '../services/db';
 import { EMPTY_GAME_SPEC } from '../services/specPromptBuilder';
-import type { AgentProgressEvent, GameSpecDraft } from '../types/app';
+import type { AgentProgressEvent, CastTarget, GameSpecDraft } from '../types/app';
 import { AppNext } from './AppNext';
 import { Sheet } from './ds/Dialog';
 import { GameButton } from './ds/GameButton';
@@ -77,6 +78,8 @@ export function noticeToText(n: StudioNotice, locale: UiLocale): string | null {
       return t('notice.musicOff');
     case 'dbBlocked':
       return t('notice.dbBlocked');
+    case 'targetMissing':
+      return t('notice.targetMissing');
   }
 }
 
@@ -217,8 +220,11 @@ export function RealAppNext() {
   const [drawingOpen, setDrawingOpen] = React.useState(false);
   const [specDraft, setSpecDraft] = React.useState<GameSpecDraft>(EMPTY_GAME_SPEC);
 
+  // 送出時才發現今天的額度已用完：打開「今天的魔法用完了」面板（可直接掃描老師的 QR 碼）
+  const [quotaRequest, setQuotaRequest] = React.useState<{ id: number } | null>(null);
   const studio = useStudioController({
     notify: (n) => {
+      if (n.kind === 'quotaExhausted') setQuotaRequest({ id: ++seq.current });
       const text = noticeToText(n, getLocale());
       if (text) say(text);
     },
@@ -226,14 +232,38 @@ export function RealAppNext() {
     getOutputLocale: () => toOutputLocale(getLocale()),
   });
 
-  // 開發模式除錯用：只開放模擬器（讀 getBgmDebugState 等），不暴露含金鑰的設定；正式版不會有
+  // 最近一次送出的明確目標（開發模式除錯用）
+  const lastCastRef = React.useRef<{ style: string; target: CastTarget; at: number } | null>(null);
+  // 開發模式除錯用：只開放模擬器與「最近一次送出的目標」，不暴露含金鑰的設定；正式版不會有
   if (import.meta.env.DEV && typeof window !== 'undefined') {
-    (window as unknown as { __studio?: unknown }).__studio = { sim: () => studio.simRef.current };
+    (window as unknown as { __studio?: unknown }).__studio = {
+      sim: () => studio.simRef.current,
+      lastCast: () => lastCastRef.current,
+      generationTarget: () => ({ target: studio.generation.target, targetName: studio.generation.targetName, lastResult: studio.generation.lastResult }),
+    };
   }
 
+  // 語音輸入：說完的字加進「開始說話時那個畫面的目標」的草稿
+  const voiceTargetRef = React.useRef<CastTarget>({ kind: 'new' });
   const voice = useVoiceInput((txt) => {
-    studio.setPromptText((cur) => (cur.trim() ? `${cur.trim()} ${txt}` : txt));
+    studio.setWishDraft(voiceTargetRef.current, (cur) => (cur.trim() ? `${cur.trim()} ${txt}` : txt));
   });
+
+  // 「改我的作品」清單的縮圖：每個作品目前版本的截圖
+  const [projectThumbs, setProjectThumbs] = React.useState<Record<string, string | undefined>>({});
+  const thumbKey = studio.projects.map((p) => `${p.id}:${p.currentVersionId}`).join('|') + `#${studio.currentVersion?.thumbnailDataUrl ? 1 : 0}`;
+  React.useEffect(() => {
+    let alive = true;
+    void Promise.all(
+      studio.projects.map(async (p) => [p.id, (await getLatestVersionForProject(p.id).catch(() => null))?.thumbnailDataUrl] as const)
+    ).then((pairs) => {
+      if (alive) setProjectThumbs(Object.fromEntries(pairs));
+    });
+    return () => {
+      alive = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [thumbKey]);
 
   // 「可能有小問題」只跟著那一個版本（控制器在存檔時記下版本 id）；換作品或還原其他版本後就不再顯示
   const { generation, currentVersion } = studio;
@@ -251,7 +281,8 @@ export function RealAppNext() {
     simStatus: studio.simStatus,
     simError: localizeSimError(studio.simError, locale),
     muted: studio.muted,
-    promptText: studio.promptText,
+    wishDrafts: studio.wishDrafts,
+    projectThumbs,
     specDraft,
     generation: {
       isGenerating: generation.isGenerating,
@@ -259,6 +290,9 @@ export function RealAppNext() {
       errorMessage: localizeLlmError(generation.errorMessage, generation.errorKind, locale),
       outcome: generation.outcome,
       unverified: !generation.isGenerating && !!currentVersion && generation.unverifiedVersionId === currentVersion.id,
+      target: generation.target,
+      targetName: generation.targetName,
+      lastResult: generation.lastResult,
     },
     scannedDrawings: studio.scannedDrawings,
     customBgmTracks: studio.customBgmTracks,
@@ -272,11 +306,19 @@ export function RealAppNext() {
   };
 
   const actions: AppNextActions = {
-    onPromptChange: studio.setPromptText,
+    onDraftChange: (target, text) => studio.setWishDraft(target, text),
     onSpecChange: setSpecDraft,
-    onCast: (style, mode) => {
+    // 一律帶明確目標：設計師模式只做新作品；許願則照畫面指定的目標（不再用目前作品猜）
+    onCast: (style, target) => {
+      lastCastRef.current = { style, target, at: Date.now() };
       if (style === 'spec') studio.submitSpec(specDraft);
-      else studio.submitPrompt(mode ?? (studio.currentProject ? 'iterate' : 'create'));
+      else studio.castWish(target);
+    },
+    onSelectProject: (id) => studio.selectProject(id),
+    onCheckTeacherQr: studio.checkTeacherQr,
+    onRedeemTeacherQr: async (raw) => {
+      const r = await studio.redeemTeacherQr(raw);
+      return r.ok ? { ok: true, remaining: r.remaining, applied: r.applied } : r;
     },
     onCancelGeneration: () => {
       studio.cancelGeneration();
@@ -298,7 +340,13 @@ export function RealAppNext() {
     },
     onRemoveRecording: (id) => void studio.projectMedia.removeRecording(id),
     onUpdateRecording: (id, patch) => void studio.projectMedia.updateRecording(id, patch),
-    onVoiceInput: voice.supported ? voice.toggle : undefined,
+    onVoiceInput: voice.supported
+      ? (target) => {
+          // copy 與 edit 共用同一個作品的草稿
+          voiceTargetRef.current = target.kind === 'copy' ? { kind: 'edit', projectId: target.projectId } : target;
+          voice.toggle();
+        }
+      : undefined,
     voiceListening: voice.listening,
     onOpenParentSettings: () => setSettingsMode(parentUnlocked ? 'settings' : 'gate'),
     onDownloadBin: studio.downloadCurrentBin,
@@ -338,6 +386,7 @@ export function RealAppNext() {
         deviceScreen={deviceScreen}
         notice={notice}
         navRequest={navRequest}
+        quotaRequest={quotaRequest}
         initialRoot={shortcut.root}
       />
 

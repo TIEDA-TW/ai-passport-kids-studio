@@ -33,4 +33,15 @@ describe('畫面堆疊', () => {
     s = stackReducer(s, { type: 'settle', id: 'play' });
     expect(s.entries.map((e) => e.id)).toEqual(['create', 'play']);
   });
+
+  it('從「做一個新的」或「改我的作品」完成後，返回不會回到選擇畫面', () => {
+    for (const mid of ['createNew', 'pickProject'] as const) {
+      let s = initialStack('create');
+      s = stackReducer(s, { type: 'push', id: mid });
+      s = stackReducer(s, { type: 'push', id: 'vibe', param: 'new' });
+      s = stackReducer(s, { type: 'push', id: 'generating' });
+      s = stackReducer(s, { type: 'settle', id: 'play' });
+      expect(s.entries.map((e) => e.id)).toEqual(['create', 'play']);
+    }
+  });
 });

@@ -10,7 +10,7 @@ import type { AppNextActions, AppNextState } from '../src/ui-next/types';
 
 const noop = () => undefined;
 const actions: AppNextActions = {
-  onPromptChange: noop,
+  onDraftChange: noop,
   onSpecChange: noop,
   onCast: noop,
   onCancelGeneration: noop,

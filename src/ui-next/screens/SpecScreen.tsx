@@ -11,6 +11,7 @@ import { TopBar } from '../ds/TopBar';
 import { t } from '../i18n/locale';
 import type { StringKey } from '../i18n/strings';
 import { cx } from '../tokens';
+import { ModeBadge } from '../parts/ModeBadge';
 
 type CardKey = 'characters' | 'genre' | 'controls' | 'rules' | 'world' | 'specialFx';
 
@@ -81,7 +82,7 @@ export function SpecScreen({ spec, onSpecChange, remaining, isGenerating, onBack
             {last ? (
               <GameButton tone="grad" size="lg" fullWidth disabled={!canCast} onClick={onCast} className="flex-1 !text-[21px]">
                 <Sparkles size={24} strokeWidth={2.4} fill="#FFC93C" className="text-nx-yellow" aria-hidden="true" />
-                {t('common.cast')}
+                {t('cast.new')}
               </GameButton>
             ) : (
               <GameButton tone="purple" size="lg" fullWidth onClick={() => setStep((s) => s + 1)} className="flex-1 !text-[21px]">
@@ -98,6 +99,8 @@ export function SpecScreen({ spec, onSpecChange, remaining, isGenerating, onBack
       }
     >
       <TopBar title={t('create.spec')} onBack={onBack} />
+      {/* 設計師模式一律做新作品 */}
+      <ModeBadge kind="new" compact />
       <ProgressSteps steps={steps} current={step} onSelect={setStep} />
 
       <Card shadow="md" radius="xl" className="flex flex-1 flex-col gap-3 p-4">

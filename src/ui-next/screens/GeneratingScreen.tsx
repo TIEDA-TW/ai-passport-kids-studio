@@ -6,20 +6,24 @@ import { ScreenBody } from '../ds/Screen';
 import { TopBar } from '../ds/TopBar';
 import { t } from '../i18n/locale';
 import { MagicProgress } from '../parts/MagicProgress';
+import { ModeBadge, type ModeKind } from '../parts/ModeBadge';
 
 export interface GeneratingScreenProps {
   progress: AgentProgressEvent | null;
   isGenerating: boolean;
   /** 失敗時的訊息（有值就顯示重試） */
   errorMessage?: string | null;
-  projectName?: string;
+  /** 這次是做新的、修改還是複製再改（由控制器記下的明確目標，不看目前選到哪個作品） */
+  mode?: ModeKind | null;
+  /** edit／copy：發起時那個作品的名稱 */
+  targetName?: string | null;
   /** 取消生成；生成中提供取消鈕，結束後則是「先回去」 */
   onCancel?: () => void;
   onRetry?: () => void;
 }
 
 // 魔法生成中：三階段（想企劃／寫程式／試玩檢查）對應 AgentProgressEvent.step
-export function GeneratingScreen({ progress, isGenerating, errorMessage, projectName, onCancel, onRetry }: GeneratingScreenProps) {
+export function GeneratingScreen({ progress, isGenerating, errorMessage, mode, targetName, onCancel, onRetry }: GeneratingScreenProps) {
   const step = progress?.step ?? 1;
   return (
     <ScreenBody
@@ -39,7 +43,8 @@ export function GeneratingScreen({ progress, isGenerating, errorMessage, project
         </>
       }
     >
-      <TopBar title={t('gen.title')} subtitle={projectName} />
+      <TopBar title={t('gen.title')} />
+      {mode && <ModeBadge kind={mode} name={targetName} compact />}
 
       <div className="flex flex-col items-center gap-3 rounded-3xl border-2 border-nx-edge bg-nx-violet p-6 text-center shadow-nx-card">
         <div

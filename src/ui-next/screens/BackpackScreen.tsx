@@ -43,16 +43,19 @@ export interface BackpackScreenProps {
   onScanDrawing: () => void;
   onOpenMusic: (trackId?: string) => void;
   onOpenRecorder: () => void;
+  /** 從「做新遊戲」打開：只顯示畫作（音樂與錄音屬於目前作品，不能在做新的時候改到舊作品） */
+  drawingsOnly?: boolean;
 }
 
 // 素材背包：畫作／音樂／錄音三個分頁（tablist），點素材切換「使用中」
 export function BackpackScreen(p: BackpackScreenProps) {
   const [tab, setTab] = React.useState<PackTab>('drawings');
-  const tabs: Array<{ id: PackTab; label: string; n: number }> = [
+  const allTabs: Array<{ id: PackTab; label: string; n: number }> = [
     { id: 'drawings', label: t('pack.drawings'), n: p.drawings.length },
     { id: 'music', label: t('pack.music'), n: p.tracks.length },
     { id: 'recordings', label: t('pack.recordings'), n: p.recordings.length },
   ];
+  const tabs = p.drawingsOnly ? allTabs.slice(0, 1) : allTabs;
   const onKey = (e: React.KeyboardEvent) => {
     const i = tabs.findIndex((x) => x.id === tab);
     if (e.key === 'ArrowRight') setTab(tabs[(i + 1) % tabs.length].id);
@@ -62,7 +65,7 @@ export function BackpackScreen(p: BackpackScreenProps) {
     <ScreenBody>
       <TopBar title={t('pack.title')} onBack={p.onBack} />
 
-      <div role="tablist" aria-label={t('pack.kinds')} onKeyDown={onKey} className="grid grid-cols-3 gap-2 rounded-full bg-nx-panel p-1.5">
+      <div role="tablist" aria-label={t('pack.kinds')} onKeyDown={onKey} className={cx('grid gap-2 rounded-full bg-nx-panel p-1.5', p.drawingsOnly ? 'grid-cols-1' : 'grid-cols-3')}>
         {tabs.map((x) => {
           const on = x.id === tab;
           return (
@@ -172,11 +175,12 @@ export function BackpackScreen(p: BackpackScreenProps) {
         <h2 id="pack-workshops" className="text-base font-black text-nx-ink">
           {t('pack.workshops')}
         </h2>
-        <div className="grid grid-cols-3 gap-2">
+        <div className={cx('grid gap-2', p.drawingsOnly ? 'grid-cols-1' : 'grid-cols-3')}>
           <GameButton tone="yellow" stacked onClick={p.onScanDrawing} className="!min-h-[84px] !rounded-[18px] !px-1 !text-base">
             <Glyph icon={Camera} hue="gold" size={28} />
             {t('pack.scanShort')}
           </GameButton>
+          {!p.drawingsOnly && (<>
           <GameButton tone="mint" stacked onClick={() => p.onOpenMusic()} className="!min-h-[84px] !rounded-[18px] !px-1 !text-base">
             <Glyph icon={Music} hue="green" size={28} />
             {t('pack.musicShort')}
@@ -185,6 +189,7 @@ export function BackpackScreen(p: BackpackScreenProps) {
             <Glyph icon={Mic} hue="rose" size={28} />
             {t('pack.recShort')}
           </GameButton>
+          </>)}
         </div>
       </Panel>
     </ScreenBody>

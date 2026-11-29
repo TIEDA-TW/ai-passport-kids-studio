@@ -5,7 +5,7 @@
 import React from 'react';
 import { BUILTIN_TEMPLATES } from '../data/templates';
 import { usePwaInstall } from './usePwaInstall';
-import { loadProjectMediaBundle, useProjectMedia } from './useProjectMedia';
+import { bundleToClipPromptInfos, loadProjectMediaBundle, useProjectMedia } from './useProjectMedia';
 import {
   isPipelineCancelled,
   QuotaExhaustedError,
@@ -26,15 +26,20 @@ import { lintPassportCode } from '../services/codeLinter';
 import {
   canMakeAiCall,
   getDailyUsage,
+  getTeacherQrStatus,
   incrementDailyUsage,
   loadLlmConfig,
+  redeemTeacherQr,
   saveLlmConfig,
+  type TeacherQrRedeemResult,
+  type TeacherQrStatus,
 } from '../services/cryptoStorage';
 import {
   addVersionToProject,
   createProjectWithInitialVersion,
   deleteProject,
   getLatestVersionForProject,
+  getProject,
   getRawSetting,
   listProjects,
   listVersions,
@@ -51,7 +56,8 @@ import {
 } from '../services/db';
 import { checkKidInput } from '../services/contentGuard';
 import { LlmError, type LlmUsage } from '../services/llmClient';
-import { buildSimMediaPayload } from '../services/mediaInjector';
+import { auditMediaUsage, buildSimMediaPayload, type PlatformMediaBundle } from '../services/mediaInjector';
+import { copyProjectMedia } from '../services/mediaStore';
 import { compileGameSpecToPrompt } from '../services/specPromptBuilder';
 import { PassportSimulatorClient } from '../services/simulatorClient';
 import type {
@@ -59,6 +65,8 @@ import type {
   AppVersion,
   ArtStylePreset,
   AssetUsageReport,
+  CastResultInfo,
+  CastTarget,
   CustomBgmTrack,
   ExportedProjectBundle,
   GameSpecDraft,
@@ -104,7 +112,9 @@ export type StudioNotice =
   | { kind: 'musicOff' }
   | { kind: 'recordingSaved'; name: string; slot: number }
   | { kind: 'screenshotSaved' }
-  | { kind: 'dbBlocked' };
+  | { kind: 'dbBlocked' }
+  /** 要修改的作品不存在了（例如生成前被刪除） */
+  | { kind: 'targetMissing' };
 
 /** 舊介面（繁體中文）沿用的提示文字 */
 export function describeNoticeZh(n: StudioNotice): string {
@@ -162,6 +172,8 @@ export function describeNoticeZh(n: StudioNotice): string {
       return '📸 已儲存目前掌機截圖！';
     case 'dbBlocked':
       return '作品資料庫被另一個分頁占用了，請關閉其他 AI Passport 分頁後再試';
+    case 'targetMissing':
+      return '找不到要修改的作品，請重新選一個作品';
   }
 }
 
@@ -182,6 +194,37 @@ export interface StudioGenerationState {
   unverifiedIssue: string | null;
   /** 未通過驗證的那個版本 id（換作品或還原到其他版本後就不再提示） */
   unverifiedVersionId: string | null;
+  /** 這次（生成中／最近一次）施展魔法的明確目標 */
+  target: CastTarget | null;
+  /** edit／copy：發起時那個作品的名稱（生成畫面顯示「正在修改《名稱》」） */
+  targetName: string | null;
+  /** 最近一次成功（含 unverified）寫入的結果 */
+  lastResult: CastResultInfo | null;
+}
+
+/** 許願草稿：新作品一份、修改則每個作品各一份（互不殘留） */
+export interface WishDrafts {
+  new: string;
+  edit: Record<string, string>;
+}
+
+/** 施展魔法當下凍結的「底稿」：生成途中切換作品也不會改變 */
+interface CastBase {
+  /** edit／copy 的來源作品；new 為 null */
+  project: Project | null;
+  code?: string;
+  svgAssets?: Record<string, string>;
+  controlsGuide?: AppVersion['controlsGuide'];
+  summary?: string;
+  /** 平台媒體（音樂／錄音）：new 一律是空的 */
+  media: PlatformMediaBundle;
+}
+
+const EMPTY_MEDIA: PlatformMediaBundle = { clips: [] };
+
+export function sameTarget(a: CastTarget | null | undefined, b: CastTarget | null | undefined): boolean {
+  if (!a || !b || a.kind !== b.kind) return false;
+  return a.kind === 'new' || (a as { projectId: string }).projectId === (b as { projectId: string }).projectId;
 }
 
 export interface StudioControllerOptions {
@@ -225,12 +268,18 @@ const EMPTY_GENERATION: StudioGenerationState = {
   outcome: null,
   unverifiedIssue: null,
   unverifiedVersionId: null,
+  target: null,
+  targetName: null,
+  lastResult: null,
 };
 
 export interface AiGenerationParams {
   rawPromptText: string;
-  modeOverride: 'create' | 'iterate';
+  /** 明確目標（不再用 create／iterate 與目前作品推斷） */
+  target: CastTarget;
   promptLabel: string;
+  /** 成功後要清掉的草稿（舊介面的 promptText 或新介面的許願草稿） */
+  clearDraft?: 'classic' | 'wish';
   buttonHints?: { up?: string; down?: string; ok?: string };
   forceFast?: boolean;
   /** 一鍵修 Bug：要修的錯誤訊息（有值就走 runFixBugGeneration） */
@@ -277,7 +326,22 @@ export function useStudioController(options: StudioControllerOptions) {
 
   const [generationMode, setGenerationModeState] = React.useState<GenerationMode>('agent');
   const [stylePreset, setStylePreset] = React.useState<ArtStylePreset>('cream-pixel');
+  // 舊介面（App.tsx）的單一草稿；新介面改用下方依目標分開的 wishDrafts
   const [promptText, setPromptText] = React.useState('');
+  const [wishDrafts, setWishDrafts] = React.useState<WishDrafts>({ new: '', edit: {} });
+  const getWishDraft = React.useCallback(
+    (target: CastTarget) => (target.kind === 'new' ? wishDrafts.new : (wishDrafts.edit[target.projectId] ?? '')),
+    [wishDrafts]
+  );
+  /** 更新某個目標的草稿（copy 與 edit 共用同一個作品的草稿） */
+  const setWishDraft = React.useCallback((target: CastTarget, next: string | ((cur: string) => string)) => {
+    setWishDrafts((d) => {
+      const cur = target.kind === 'new' ? d.new : (d.edit[target.projectId] ?? '');
+      const val = typeof next === 'function' ? next(cur) : next;
+      if (target.kind === 'new') return { ...d, new: val };
+      return { ...d, edit: { ...d.edit, [target.projectId]: val } };
+    });
+  }, []);
   const [generation, setGeneration] = React.useState<StudioGenerationState>(EMPTY_GENERATION);
   const [isExportingBin, setIsExportingBin] = React.useState(false);
 
@@ -502,6 +566,12 @@ export function useStudioController(options: StudioControllerOptions) {
     async (projectId: string) => {
       await deleteProject(projectId);
       await projectMedia.removeAllFor(projectId).catch(() => undefined);
+      setWishDrafts((d) => {
+        if (!(projectId in d.edit)) return d;
+        const edit = { ...d.edit };
+        delete edit[projectId];
+        return { ...d, edit };
+      });
       const remaining = await listProjects();
       setProjects(remaining);
       if (currentProject?.id === projectId) {
@@ -636,48 +706,107 @@ export function useStudioController(options: StudioControllerOptions) {
   );
 
   // ===== AI 生成 =====
+  /**
+   * 施展魔法當下凍結底稿。
+   * - new：什麼都不帶（不帶既有作品的程式碼、圖片素材、名稱、按鍵說明、摘要、音樂與錄音）
+   * - edit／copy 且正是畫面上的作品：用記憶體中正在顯示的程式（含時光機還原、舊介面手動修改）
+   * - edit／copy 其他作品：從資料庫讀出該作品目前版本與媒體
+   * 回傳 null = 找不到指定作品。
+   */
+  const resolveCastBase = async (target: CastTarget): Promise<CastBase | null> => {
+    if (target.kind === 'new') return { project: null, media: EMPTY_MEDIA };
+    const displayed = currentProject && currentProject.id === target.projectId ? currentProject : null;
+    if (displayed) {
+      const media =
+        projectMedia.loadedProjectId === displayed.id ? projectMedia.bundle : await loadProjectMediaBundle(displayed.id);
+      return {
+        project: displayed,
+        code: currentCode,
+        svgAssets: currentSvgAssets,
+        controlsGuide,
+        summary: lastSummary,
+        media,
+      };
+    }
+    const proj = await getProject(target.projectId).catch(() => undefined);
+    if (!proj) return null;
+    const ver = await getLatestVersionForProject(proj.id).catch(() => null);
+    if (!ver) return null;
+    return {
+      project: proj,
+      code: ver.code,
+      svgAssets: ver.svgAssets,
+      controlsGuide: ver.controlsGuide,
+      summary: ver.summary,
+      media: await loadProjectMediaBundle(proj.id),
+    };
+  };
+
+  /** 依明確目標寫入：new／copy 建立新作品；edit 一定是對「發起時指定的作品」新增版本 */
   const commitGeneratedResult = async (
     result: LlmGenerationResult,
-    modeOverride: 'create' | 'iterate',
+    target: CastTarget,
+    base: CastBase,
     promptLabel: string
-  ): Promise<AppVersion> => {
-    if (modeOverride === 'create' || !currentProject) {
+  ): Promise<{ version: AppVersion; info: CastResultInfo }> => {
+    if (target.kind === 'new' || target.kind === 'copy') {
+      const src = target.kind === 'copy' ? base.project : null;
+      const merged: Record<string, string> = { ...(src ? base.svgAssets || {} : {}), ...(result.svgAssets || {}) };
+      // 複製版和原作品同名時加上「2」，避免在遊戲櫃裡分不出來
+      const rawName = result.appName?.trim() || src?.name || '我的作品';
+      const name = src && rawName === src.name ? `${rawName} 2` : rawName;
       const created = await createProjectWithInitialVersion({
-        name: result.appName,
+        name,
         code: result.code,
         summary: result.kidSummary,
         promptUsed: promptLabel,
         controlsGuide: result.controlsGuide,
-        svgAssets: result.svgAssets,
+        svgAssets: Object.keys(merged).length > 0 ? merged : undefined,
       });
-      // 音訊：做新遊戲時沿用素材列上看到的音樂與錄音（複製一份到新作品）
-      if (currentProject) {
-        await projectMedia.copyTo(created.project.id).catch(() => undefined);
-      }
+      // 複製一份再改：連同原作品的音樂與錄音一起複製（原作品不動）；做新的則什麼都不帶
+      if (src) await copyProjectMedia(src.id, created.project.id).catch(() => undefined);
       setProjects(await listProjects());
       setCurrentProject(created.project);
       setVersions([created.version]);
       applyVersion(created.version);
       optsRef.current.onProjectCreated?.();
       void runSimulation(created.version.code, created.version.id, created.version.svgAssets, created.project.id);
-      return created.version;
+      return {
+        version: created.version,
+        info: {
+          kind: target.kind,
+          projectId: created.project.id,
+          projectName: created.project.name,
+          versionNumber: created.version.versionNumber,
+          sourceName: src?.name,
+        },
+      };
     }
-    const mergedAssets: Record<string, string> = { ...(currentSvgAssets || {}), ...(result.svgAssets || {}) };
+    const mergedAssets: Record<string, string> = { ...(base.svgAssets || {}), ...(result.svgAssets || {}) };
     const finalAssets = Object.keys(mergedAssets).length > 0 ? mergedAssets : undefined;
     const added = await addVersionToProject({
-      projectId: currentProject.id,
+      projectId: target.projectId,
       code: result.code,
       summary: result.kidSummary,
       promptUsed: promptLabel,
       controlsGuide: result.controlsGuide,
       svgAssets: finalAssets,
     });
+    // 結果一律寫回發起時指定的作品；畫面也切回那個作品，讓孩子看到剛改好的版本
     setProjects(await listProjects());
     setCurrentProject(added.project);
     setVersions(await listVersions(added.project.id));
     applyVersion(added.version);
     void runSimulation(added.version.code, added.version.id, added.version.svgAssets, added.project.id);
-    return added.version;
+    return {
+      version: added.version,
+      info: {
+        kind: 'edit',
+        projectId: added.project.id,
+        projectName: added.project.name,
+        versionNumber: added.version.versionNumber,
+      },
+    };
   };
 
   const abortRef = React.useRef<AbortController | null>(null);
@@ -724,8 +853,19 @@ export function useStudioController(options: StudioControllerOptions) {
       }
     }
 
+    const target = params.target;
+    // 底稿在任何 await 之前就從這次 render 的值決定（之後切換作品也不影響）
+    const base = await resolveCastBase(target);
+    if (!base) {
+      notify({ kind: 'targetMissing' });
+      return;
+    }
+    const isNew = target.kind === 'new';
+
     const quota = await canMakeAiCall(llmConfig.dailyLimit);
     if (!quota.allowed) {
+      // 畫面上的剩餘次數可能過時（例如另一個分頁用掉了）：同步一次
+      setDailyUsed(quota.used);
       notify({ kind: 'quotaExhausted', used: quota.used });
       return;
     }
@@ -746,6 +886,8 @@ export function useStudioController(options: StudioControllerOptions) {
       isGenerating: true,
       stage: 'AI 魔法師正在構思程式...',
       activeMode: effectiveAgent ? 'agent' : 'fast',
+      target,
+      targetName: base.project?.name ?? null,
     });
 
     const onUsageIncrement = async () => {
@@ -760,19 +902,22 @@ export function useStudioController(options: StudioControllerOptions) {
       let verifiedOk = true;
       let issue: string | null = null;
       const selectedDrawings = scannedDrawings.filter((d) => d.selected);
-      // 音訊：音樂選擇跟著作品（projectMedia），錄音清單提供給 LLM，離屏驗證也注入同一份媒體
-      const activeBgm = projectMedia.activeTrack;
-      const attachedClips = projectMedia.clipPromptInfos;
-      const mediaForCode = projectMedia.simPayloadFor;
+      // 音訊：用凍結的底稿媒體（new 為空）；錄音清單提供給 LLM，離屏驗證也注入同一份媒體
+      const media = base.media;
+      const activeBgm = media.bgm?.kind === 'track' ? media.bgm.track : null;
+      const attachedClips = bundleToClipPromptInfos(media);
+      const mediaForCode = (code: string) => buildSimMediaPayload(code, media);
+      const mode: 'create' | 'iterate' = isNew ? 'create' : 'iterate';
+      const baseName = isNew ? undefined : base.project?.name;
 
       if (effectiveAgent) {
         const pipelineParams: PipelineCompatParams = {
           config: llmConfig,
-          mode: params.modeOverride,
+          mode,
           userIdea: params.rawPromptText,
-          currentCode: params.modeOverride === 'iterate' ? currentCode : undefined,
-          currentName: currentProject?.name || '我的作品',
-          currentSvgAssets: params.modeOverride === 'iterate' ? currentSvgAssets : undefined,
+          currentCode: isNew ? undefined : base.code,
+          currentName: baseName || '我的作品',
+          currentSvgAssets: isNew ? undefined : base.svgAssets,
           attachedDrawings: selectedDrawings,
           attachedBgm: activeBgm,
           attachedClips,
@@ -804,9 +949,9 @@ export function useStudioController(options: StudioControllerOptions) {
         };
         const common = {
           config: llmConfig,
-          currentName: currentProject?.name || '我的作品',
-          currentControlsGuide: controlsGuide,
-          currentSummary: lastSummary,
+          currentName: baseName || '我的作品',
+          currentControlsGuide: isNew ? undefined : base.controlsGuide,
+          currentSummary: isNew ? undefined : base.summary,
           mediaForCode,
           outputLocale,
           signal,
@@ -819,16 +964,16 @@ export function useStudioController(options: StudioControllerOptions) {
           params.fixTraceback !== undefined
             ? await runFixBugGeneration({
                 ...common,
-                currentCode,
-                currentSvgAssets,
+                currentCode: base.code ?? '',
+                currentSvgAssets: base.svgAssets,
                 errorTraceback: params.fixTraceback,
               })
             : await runFastGeneration({
                 ...common,
-                mode: params.modeOverride,
+                mode,
                 userIdea: params.rawPromptText,
-                currentCode: params.modeOverride === 'iterate' ? currentCode : undefined,
-                currentSvgAssets: params.modeOverride === 'iterate' ? currentSvgAssets : undefined,
+                currentCode: isNew ? undefined : base.code,
+                currentSvgAssets: isNew ? undefined : base.svgAssets,
                 attachedDrawings: selectedDrawings,
                 attachedBgm: activeBgm,
                 attachedClips,
@@ -842,15 +987,16 @@ export function useStudioController(options: StudioControllerOptions) {
       }
       if (!alive()) return;
 
-      const version = await commitGeneratedResult(result, params.modeOverride, params.promptLabel);
+      const { version, info } = await commitGeneratedResult(result, target, base, params.promptLabel);
       if (result.assetUsage) {
         const usage = result.assetUsage;
         setGeneratedUsage((m) => ({ ...m, [version.id]: usage }));
       }
-      setPromptText('');
+      if (params.clearDraft === 'classic') setPromptText('');
+      if (params.clearDraft === 'wish') setWishDraft(target, '');
       navigate('play');
       // 音訊：生成後檢查錄音是否被程式用到（得分／結束靠 sfx 對應，自訂錄音需 LLM 呼叫 play_clip）
-      const mediaWarnings = projectMedia.audit(result.code);
+      const mediaWarnings = auditMediaUsage(result.code, media).warnings;
       if (mediaWarnings.length > 0) {
         setTimeout(() => notify({ kind: 'mediaWarning', message: mediaWarnings[0] }), 3800);
       }
@@ -863,17 +1009,27 @@ export function useStudioController(options: StudioControllerOptions) {
         outcome: verifiedOk ? 'success' : 'unverified',
         unverifiedIssue: verifiedOk ? null : issue || '離屏試玩檢查沒有通過',
         unverifiedVersionId: verifiedOk ? null : version.id,
+        target,
+        targetName: base.project?.name ?? null,
+        lastResult: info,
       });
       notify(verifiedOk ? { kind: 'generated', agent: effectiveAgent } : { kind: 'generatedUnverified' });
     } catch (err) {
       if (!alive()) return;
       if (signal.aborted || isPipelineCancelled(err)) {
-        setGeneration({ ...EMPTY_GENERATION, outcome: 'cancelled' });
+        setGeneration({ ...EMPTY_GENERATION, outcome: 'cancelled', target, targetName: base.project?.name ?? null });
         return;
       }
       const message = (err as Error)?.message || String(err);
       const errorKind = err instanceof LlmError || err instanceof QuotaExhaustedError ? err.kind : null;
-      setGeneration({ ...EMPTY_GENERATION, outcome: 'error', errorMessage: message, errorKind });
+      setGeneration({
+        ...EMPTY_GENERATION,
+        outcome: 'error',
+        errorMessage: message,
+        errorKind,
+        target,
+        targetName: base.project?.name ?? null,
+      });
       notify({ kind: 'generationError', message, errorKind: errorKind ?? undefined });
     } finally {
       if (abortRef.current === controller) abortRef.current = null;
@@ -882,20 +1038,46 @@ export function useStudioController(options: StudioControllerOptions) {
   const runAiGenerationRef = React.useRef(runAiGeneration);
   runAiGenerationRef.current = runAiGeneration;
 
-  /** 許願／改一下：孩子自己打的字 */
+  /**
+   * 新介面：對「明確目標」施展魔法（文字預設取該目標自己的草稿）。
+   * new 絕不帶既有作品的任何東西；edit 一定新增版本到 target.projectId；copy 以該作品為底另存新作品。
+   */
+  const castWish = React.useCallback(
+    (target: CastTarget, opts?: { text?: string; buttonHints?: { up?: string; down?: string; ok?: string } }) => {
+      const finalIdea = (opts?.text ?? getWishDraft(target)).trim();
+      if (!finalIdea) return;
+      void runAiGenerationRef.current({
+        rawPromptText: finalIdea,
+        target,
+        promptLabel: finalIdea,
+        buttonHints: opts?.buttonHints,
+        checkInput: true,
+        clearDraft: opts?.text === undefined ? 'wish' : undefined,
+      });
+    },
+    [getWishDraft]
+  );
+
+  /**
+   * 舊介面（App.tsx）的許願：舊介面畫面上有明確的「改這個作品／做新遊戲」切換，
+   * 這裡把它換成明確目標（iterate = 修改畫面上正在顯示的作品；舊介面沒有作品時才會是新作品）。
+   */
   const submitPrompt = React.useCallback(
     (mode: 'create' | 'iterate', buttonHints?: { up?: string; down?: string; ok?: string }, overridePromptText?: string) => {
       const finalIdea = (overridePromptText ?? promptText).trim();
       if (!finalIdea) return;
+      const target: CastTarget =
+        mode === 'iterate' && currentProject ? { kind: 'edit', projectId: currentProject.id } : { kind: 'new' };
       void runAiGenerationRef.current({
         rawPromptText: finalIdea,
-        modeOverride: mode,
+        target,
         promptLabel: overridePromptText ? '進階結構化 Spec 設計書創作' : finalIdea,
         buttonHints,
         checkInput: true,
+        clearDraft: 'classic',
       });
     },
-    [promptText]
+    [promptText, currentProject]
   );
 
   /** 設計師模式：把 6 張設計卡組成 Spec 提示詞（一律做新遊戲） */
@@ -907,26 +1089,43 @@ export function useStudioController(options: StudioControllerOptions) {
     if (!rawText) return;
     void runAiGenerationRef.current({
       rawPromptText: compiled.promptText,
-      modeOverride: 'create',
+      target: { kind: 'new' },
       promptLabel: '進階結構化 Spec 設計書創作',
       buttonHints: compiled.buttonHints,
       checkInput: true,
     });
   }, []);
 
+  /** 一鍵修 Bug：修的一定是「按下時畫面上的那個作品」 */
   const fixBug = React.useCallback(
     (tracebackText?: string) => {
+      if (!currentProject) {
+        notify({ kind: 'targetMissing' });
+        return;
+      }
       const tb = tracebackText || simError?.rawTraceback || generation.unverifiedIssue || '執行異常';
       void runAiGenerationRef.current({
         rawPromptText: '自動修復錯誤',
-        modeOverride: 'iterate',
+        target: { kind: 'edit', projectId: currentProject.id },
         promptLabel: '一鍵 AI 自動修復錯誤',
         forceFast: true,
         fixTraceback: tb,
       });
     },
-    [simError, generation.unverifiedIssue]
+    [simError, generation.unverifiedIssue, currentProject, notify]
   );
+
+  // ===== 老師的補充次數 QR（學生端免解鎖；只有用班級密碼簽章的 QR 才有效） =====
+  const checkTeacherQr = React.useCallback((): Promise<TeacherQrStatus> => getTeacherQrStatus(), []);
+  const redeemTeacherQrCode = React.useCallback(async (raw: string): Promise<TeacherQrRedeemResult> => {
+    const res = await redeemTeacherQr(raw);
+    if (res.ok) {
+      // 用量與設定即時反映到介面（剩餘次數膠囊、施展魔法按鈕）
+      setDailyUsed(res.used);
+      setLlmConfig(res.config);
+    }
+    return res;
+  }, []);
 
   const clearGenerationOutcome = React.useCallback(() => {
     setGeneration((g) => (g.isGenerating ? g : { ...g, outcome: null, errorMessage: null, errorKind: null }));
@@ -1066,8 +1265,14 @@ export function useStudioController(options: StudioControllerOptions) {
     promptText,
     setPromptText,
     generation,
+    wishDrafts,
+    getWishDraft,
+    setWishDraft,
+    castWish,
     submitPrompt,
     submitSpec,
+    checkTeacherQr,
+    redeemTeacherQr: redeemTeacherQrCode,
     fixBug,
     cancelGeneration,
     clearGenerationOutcome,

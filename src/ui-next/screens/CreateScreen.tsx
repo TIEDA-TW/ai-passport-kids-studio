@@ -1,78 +1,69 @@
-import { ClipboardList, Mic, Sparkles } from 'lucide-react';
-import type { TemplateItem } from '../../types/app';
+import { ChevronRight, Sparkles, Wrench } from 'lucide-react';
 import { GameButton } from '../ds/GameButton';
-import { Panel } from '../ds/Surface';
+import { Glyph } from '../ds/Glyph';
 import { ScreenBody } from '../ds/Screen';
 import { TopBar } from '../ds/TopBar';
-import { Badge } from '../ds/Chip';
-import { Glyph } from '../ds/Glyph';
 import { t } from '../i18n/locale';
-import type { CreateStyle } from '../types';
+import { QuotaPill } from '../parts/Quota';
 
 export interface CreateScreenProps {
-  /** 今天還剩幾次魔法（dailyLimit - dailyUsed） */
+  /** 今天還剩幾次魔法 */
   remaining: number;
-  /** 靈感卡（只顯示前 3 個） */
-  templates: TemplateItem[];
+  /** 有幾個作品可以改（0 = 「改我的作品」停用並說明） */
+  projectCount: number;
   onBack: () => void;
-  onPickStyle: (style: CreateStyle) => void;
-  onPickTemplate: (tpl: TemplateItem) => void;
+  /** 「做一個新的」→ 之後才選許願／設計師／靈感卡 */
+  onPickNew: () => void;
+  /** 「改我的作品」→ 選要改哪一個 */
+  onPickEdit: () => void;
+  /** 點剩餘次數膠囊（打開次數面板）；沒給就只是顯示 */
+  onOpenQuota?: () => void;
 }
 
-// 選擇創作方式：許願模式（新手）／設計師模式（進階）／靈感卡
-export function CreateScreen({ remaining, templates, onBack, onPickStyle, onPickTemplate }: CreateScreenProps) {
+// 創作入口：先明確選「做一個新的」或「改我的作品」（兩個大而不同顏色的選項），不會混在一起
+export function CreateScreen({ remaining, projectCount, onBack, onPickNew, onPickEdit, onOpenQuota }: CreateScreenProps) {
+  const noProjects = projectCount <= 0;
   return (
     <ScreenBody>
-      <TopBar title={t('create.title')} onBack={onBack} />
+      <TopBar title={t('choose.title')} onBack={onBack} />
 
       <GameButton
-        tone="yellow"
-        onClick={() => onPickStyle('vibe')}
-        className="!flex-col !items-stretch !justify-start !gap-2.5 !rounded-3xl !p-[18px] text-left"
+        tone="mint"
+        onClick={onPickNew}
+        data-choice="new"
+        className="!flex-col !items-stretch !justify-start !gap-2 !rounded-3xl !border-nx-green/40 !p-[18px] text-left"
       >
-        <span className="flex items-center justify-between gap-2">
-          <Badge>{t('create.vibeLevel')}</Badge>
-          <Glyph icon={Mic} hue="gold" size={30} tile tileSize={52} className="!bg-white" />
+        <span className="flex items-center gap-3">
+          <Glyph icon={Sparkles} hue="green" size={32} tile tileSize={60} className="!bg-white" />
+          <span className="nx-title flex-1 text-[28px] font-black leading-tight">{t('choose.new')}</span>
+          <ChevronRight size={28} strokeWidth={3} aria-hidden="true" />
         </span>
-        <span className="nx-title text-[28px] font-black leading-tight">{t('create.vibe')}</span>
-        <span className="text-base font-bold leading-normal">{t('create.vibeDesc')}</span>
-        <span className="text-sm font-bold">{t('create.vibeLearn')}</span>
+        <span className="text-base font-bold leading-normal">{t('choose.newDesc')}</span>
       </GameButton>
 
       <GameButton
-        tone="sky"
-        onClick={() => onPickStyle('spec')}
-        className="!flex-col !items-stretch !justify-start !gap-2.5 !rounded-3xl !p-[18px] text-left"
+        tone="orange"
+        onClick={onPickEdit}
+        disabled={noProjects}
+        aria-describedby={noProjects ? 'choose-edit-none' : undefined}
+        data-choice="edit"
+        className="!flex-col !items-stretch !justify-start !gap-2 !rounded-3xl !border-nx-ember/40 !p-[18px] text-left disabled:opacity-60"
       >
-        <span className="flex items-center justify-between gap-2">
-          <Badge>{t('create.specLevel')}</Badge>
-          <Glyph icon={ClipboardList} hue="blue" size={30} tile tileSize={52} className="!bg-white" />
+        <span className="flex items-center gap-3">
+          <Glyph icon={Wrench} hue="ember" size={32} tile tileSize={60} className="!bg-white" />
+          <span className="nx-title flex-1 text-[28px] font-black leading-tight">{t('choose.edit')}</span>
+          <ChevronRight size={28} strokeWidth={3} aria-hidden="true" />
         </span>
-        <span className="nx-title text-[28px] font-black leading-tight">{t('create.spec')}</span>
-        <span className="text-base font-bold leading-normal">{t('create.specDesc')}</span>
-        <span className="text-sm font-bold">{t('create.specLearn')}</span>
+        <span className="text-base font-bold leading-normal">{noProjects ? t('choose.editNone') : t('choose.editDesc')}</span>
       </GameButton>
-
-      <Panel className="flex flex-col gap-2.5 p-3.5" as="section" aria-labelledby="tpl-title">
-        <h2 id="tpl-title" className="text-base font-black text-nx-ink">
-          {t('create.ideas')}
-        </h2>
-        {/* 手機窄寬時一張一列（名稱一行放得下，注音模式也不會多一行）；寬螢幕三欄 */}
-        <div className="grid grid-cols-1 gap-2 min-[560px]:grid-cols-3">
-          {templates.slice(0, 3).map((tpl) => (
-            <GameButton key={tpl.id} tone="white" size="sm" onClick={() => onPickTemplate(tpl)} className="!min-h-12 !rounded-2xl !px-1.5 !text-sm !leading-tight min-[560px]:!min-h-16">
-              <span className="line-clamp-2 text-center">{tpl.name}</span>
-            </GameButton>
-          ))}
-        </div>
-      </Panel>
+      {noProjects && (
+        <p id="choose-edit-none" className="sr-only">
+          {t('choose.editNone')}
+        </p>
+      )}
 
       <div className="flex-1" />
-
-      <Panel tone="white" bordered className="flex items-center gap-2.5 !rounded-full px-4 py-3">
-        <Sparkles size={22} strokeWidth={2.4} fill="currentColor" fillOpacity={0.3} className="shrink-0 text-nx-gold" aria-hidden="true" />
-        <p className="text-base font-bold text-nx-ink">{remaining > 0 ? t('create.remaining', { n: remaining }) : t('create.none')}</p>
-      </Panel>
+      <QuotaPill remaining={remaining} onClick={onOpenQuota} className="self-center" />
     </ScreenBody>
   );
 }

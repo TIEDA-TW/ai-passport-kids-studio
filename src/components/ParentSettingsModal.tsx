@@ -3,13 +3,20 @@ import QRCode from 'qrcode';
 import { Check, Coins, Lock, QrCode, RefreshCw, ScanLine, ShieldAlert, ShieldCheck, Sparkles } from 'lucide-react';
 import {
   canMakeAiCall,
+  checkParentPinRules,
+  createTeacherTopupQr,
   decodeConfigFromQrDetailed,
   encodeConfigForQr,
+  getParentPinStrength,
   hasParentPin,
   incrementDailyUsage,
+  PIN_MAX_LENGTH,
   setParentPin,
   verifyParentPinDetailed,
+  WeakPinError,
+  type PinRuleIssue,
   type QrImportResult,
+  type TeacherQrValidity,
 } from '../services/cryptoStorage';
 import { ASSET_POLICY_OPTIONS, normalizeAssetPolicy } from '../services/assetPipeline';
 import { PROVIDER_PRESETS, fetchAvailableGeminiModels, providerSupportsVision, testLlmConnection } from '../services/llmClient';
@@ -64,6 +71,32 @@ const POLICY_KEYS: Record<string, { label: StringKey; desc: StringKey }> = {
   'ai-free': { label: 'ps.policy.ai-free', desc: 'ps.policy.ai-free.desc' },
 };
 
+const PIN_ISSUE_KEY: Record<PinRuleIssue, StringKey> = {
+  length: 'ps.pinIssue.length',
+  digits: 'ps.pinIssue.digits',
+  repeated: 'ps.pinIssue.repeated',
+  sequence: 'ps.pinIssue.sequence',
+};
+
+/** 密碼規則的即時說明：空白顯示規則、不符合顯示原因、符合顯示「可以用」 */
+function PinRuleHint({ value, id }: { value: string; id: string }) {
+  const v = value.trim();
+  const issue = v ? checkParentPinRules(v) : null;
+  return (
+    <p id={id} aria-live="polite" className={cx('mt-1.5 text-sm font-bold leading-snug', !v ? 'text-nx-muted' : issue ? 'text-nx-rose' : 'text-nx-green')}>
+      {!v ? t('ps.pinRule') : issue ? `${t(PIN_ISSUE_KEY[issue])} · ${t('ps.pinRule')}` : `✓ ${t('ps.pinOk')}`}
+    </p>
+  );
+}
+
+function formatLeft(ms: number): string {
+  const s = Math.max(0, Math.ceil(ms / 1000));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}` : `${m}:${String(sec).padStart(2, '0')}`;
+}
+
 function pinMessage(res: { locked: boolean; retryAfterMs: number; attemptsLeft: number; message: string }, locale: UiLocale): string {
   if (isTraditionalChinese(locale)) return res.message || t('ps.pinWrong');
   if (res.locked) return t('ps.pinLocked', { n: Math.ceil(res.retryAfterMs / 1000) });
@@ -104,6 +137,19 @@ export const ParentSettingsModal: React.FC<ParentSettingsModalProps> = ({
   const [detectedGeminiModels, setDetectedGeminiModels] = React.useState<string[]>([]);
   const [qrDataUrl, setQrDataUrl] = React.useState('');
   const [scanning, setScanning] = React.useState(false);
+  // 這台家長密碼的強度（舊的 4–5 位短密碼要提醒更換；也不能用來產生補充次數 QR）
+  const [pinStrength, setPinStrength] = React.useState<'none' | 'weak' | 'ok' | 'unknown'>('none');
+  // 老師的「補充次數 QR」
+  const [tqReset, setTqReset] = React.useState(true);
+  const [tqLimitOn, setTqLimitOn] = React.useState(false);
+  const [tqLimit, setTqLimit] = React.useState(40);
+  const [tqConfig, setTqConfig] = React.useState(false);
+  const [tqPin, setTqPin] = React.useState('');
+  const [tqValid, setTqValid] = React.useState<TeacherQrValidity>('10m');
+  const [tqQr, setTqQr] = React.useState<{ url: string; exp: number } | null>(null);
+  const [tqMsg, setTqMsg] = React.useState('');
+  const [tqBusy, setTqBusy] = React.useState(false);
+  const [clock, setClock] = React.useState(() => Date.now());
 
   React.useEffect(() => {
     if (!isOpen) {
@@ -114,6 +160,9 @@ export const ParentSettingsModal: React.FC<ParentSettingsModalProps> = ({
       setQrDataUrl('');
       setScanning(false);
       setPendingQr(null);
+      setTqQr(null);
+      setTqPin('');
+      setTqMsg('');
       return;
     }
     setDraft(config);
@@ -129,6 +178,27 @@ export const ParentSettingsModal: React.FC<ParentSettingsModalProps> = ({
     const b = 3 + Math.floor(Math.random() * 7);
     setMathChallenge({ a, b, ans: a * b });
   }, [isOpen, config, preUnlocked]);
+
+  // 解鎖後讀取密碼強度（用 PIN 解鎖時 cryptoStorage 已記下強弱）
+  React.useEffect(() => {
+    if (!isOpen || !unlocked) return;
+    void getParentPinStrength().then(setPinStrength).catch(() => setPinStrength('none'));
+    setTqLimit(config.dailyLimit || 40);
+  }, [isOpen, unlocked, config.dailyLimit]);
+
+  // 補充次數 QR 倒數；過期自動收起
+  React.useEffect(() => {
+    if (!tqQr) return;
+    const id = window.setInterval(() => {
+      const now = Date.now();
+      setClock(now);
+      if (now >= tqQr.exp) {
+        setTqQr(null);
+        setTqMsg(t('ps.tq.expired'));
+      }
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [tqQr]);
 
   // 關閉掃描器資源
   const scannerRef = React.useRef<{ stop: () => Promise<void>; clear: () => void } | null>(null);
@@ -227,18 +297,61 @@ export const ParentSettingsModal: React.FC<ParentSettingsModalProps> = ({
   };
 
   const handleSave = async () => {
+    const pin = newPin.trim();
+    // 新密碼不符合規則（6–8 位數字、不能全部相同或連號）：不存，留在畫面上說明（setParentPin 本身也會再檢查）
+    const issue = pin ? checkParentPinRules(pin) : null;
+    if (issue) {
+      setTestMsg(`${t(PIN_ISSUE_KEY[issue])} · ${t('ps.pinRule')}`);
+      return;
+    }
     setSaving(true);
     try {
       await onSaveConfig(draft);
-      if (newPin.trim().length >= 4) {
-        await setParentPin(newPin.trim());
+      if (pin) {
+        await setParentPin(pin);
       }
       onClose();
     } catch (err) {
       // 例如非安全來源無法加密 PIN：設定已存，但 PIN 沒設成功，留在畫面上說明
-      setTestMsg(trad ? (err as Error).message : t('ps.saveErr'));
+      if (err instanceof WeakPinError) setTestMsg(`${t(PIN_ISSUE_KEY[err.issue])} · ${t('ps.pinRule')}`);
+      else setTestMsg(trad ? (err as Error).message : t('ps.saveErr'));
     } finally {
       setSaving(false);
+    }
+  };
+
+  const tqPinIssue = tqPin.trim() ? checkParentPinRules(tqPin.trim()) : 'length';
+  const tqNothing = !tqReset && !tqLimitOn && !tqConfig;
+  const tqBlocked = pinStrength === 'weak';
+  const handleMakeTopupQr = async () => {
+    setTqMsg('');
+    if (tqNothing) {
+      setTqMsg(t('ps.tq.nothing'));
+      return;
+    }
+    if (tqConfig && !draft.apiKey.trim()) {
+      setTqMsg(t('ps.qrNeedKey'));
+      return;
+    }
+    setTqBusy(true);
+    try {
+      const { text, exp } = await createTeacherTopupQr({
+        classPin: tqPin.trim(),
+        resetUsage: tqReset,
+        dailyLimit: tqLimitOn ? Math.max(1, Math.min(500, Math.round(Number(tqLimit) || 40))) : undefined,
+        config: tqConfig
+          ? { provider: draft.provider, apiKey: draft.apiKey, model: draft.model, baseUrl: draft.baseUrl, assetSourcePolicy: draft.assetSourcePolicy }
+          : undefined,
+        validity: tqValid,
+      });
+      const url = await QRCode.toDataURL(text, { width: 260, margin: 2, errorCorrectionLevel: 'M' });
+      setClock(Date.now());
+      setTqQr({ url, exp });
+    } catch (err) {
+      if (err instanceof WeakPinError) setTqMsg(`${t(PIN_ISSUE_KEY[err.issue])} · ${t('ps.pinRule')}`);
+      else setTqMsg(t('ps.tq.err'));
+    } finally {
+      setTqBusy(false);
     }
   };
 
@@ -280,6 +393,13 @@ export const ParentSettingsModal: React.FC<ParentSettingsModalProps> = ({
           </form>
         ) : (
           <div className="flex flex-col gap-4">
+            {/* 舊的 4–5 位短密碼：仍可解鎖，但醒目提醒更換（補充次數 QR 也需要 6 位數以上） */}
+            {pinStrength === 'weak' && (
+              <p role="alert" data-pin-weak="" className="flex items-start gap-2 rounded-2xl border-2 border-nx-rose/40 bg-nx-coral p-3 text-base font-black text-nx-ink">
+                <ShieldAlert size={22} className="mt-0.5 shrink-0 text-nx-rose" aria-hidden="true" />
+                {t('ps.pinWeakWarn')}
+              </p>
+            )}
             {/* 隱私聲明 */}
             <div className="space-y-2.5 rounded-2xl border-2 border-nx-edge bg-nx-mint p-3.5 text-nx-ink">
               {(
@@ -479,12 +599,16 @@ export const ParentSettingsModal: React.FC<ParentSettingsModalProps> = ({
                 <input
                   id="ps-pin"
                   type="password"
-                  maxLength={8}
+                  inputMode="numeric"
+                  autoComplete="new-password"
+                  maxLength={PIN_MAX_LENGTH}
                   value={newPin}
-                  onChange={(e) => setNewPin(e.target.value)}
+                  onChange={(e) => setNewPin(e.target.value.replace(/\D/g, ''))}
                   placeholder={hasPin ? t('ps.pinKeep') : t('ps.pinNone')}
+                  aria-describedby="ps-pin-rule"
                   className={inputClass}
                 />
+                <PinRuleHint id="ps-pin-rule" value={newPin} />
               </div>
             </div>
 
@@ -594,6 +718,97 @@ export const ParentSettingsModal: React.FC<ParentSettingsModalProps> = ({
                 </div>
               )}
             </div>
+
+            {/* 老師的「補充次數 QR」：學生免解鎖掃描；用班級密碼簽章（密碼本身不放進 QR） */}
+            <section aria-labelledby="ps-tq-title" data-teacher-qr="" className="rounded-2xl border-2 border-nx-edge bg-nx-yellow/40 p-3.5">
+              <h3 id="ps-tq-title" className="mb-1.5 flex items-center gap-1.5 text-base font-black text-nx-ink">
+                <QrCode size={20} className="shrink-0 text-nx-ember" aria-hidden="true" />
+                {t('ps.tq.title')}
+              </h3>
+              <p className="mb-1 text-[15px] font-bold leading-snug text-nx-ink">{t('ps.tq.desc')}</p>
+              <p className="mb-3 text-sm font-bold leading-snug text-nx-muted">{t('ps.tq.needStudentPin')}</p>
+              {tqBlocked ? (
+                <p role="status" className="rounded-2xl bg-nx-coral p-3 text-base font-black text-nx-ink">
+                  {t('ps.tq.weakHere')}
+                </p>
+              ) : (
+                <div className="flex flex-col gap-2.5">
+                  {(
+                    [
+                      ['tq-reset', tqReset, setTqReset, 'ps.tq.reset'],
+                      ['tq-limit', tqLimitOn, setTqLimitOn, 'ps.tq.limit'],
+                      ['tq-config', tqConfig, setTqConfig, 'ps.tq.config'],
+                    ] as const
+                  ).map(([id, on, set, label]) => (
+                    <label key={id} className="flex min-h-12 cursor-pointer items-center gap-3 rounded-2xl border-2 border-nx-edge bg-white px-3 py-2">
+                      <input type="checkbox" id={id} checked={on} onChange={(e) => set(e.target.checked)} className="h-6 w-6 shrink-0 accent-nx-purple" />
+                      <span className="text-base font-black text-nx-ink">{t(label)}</span>
+                    </label>
+                  ))}
+                  {tqLimitOn && (
+                    <div>
+                      <FieldLabel htmlFor="tq-limit-n">{t('ps.dailyLimit', { n: dailyUsed })}</FieldLabel>
+                      <input
+                        id="tq-limit-n"
+                        type="number"
+                        min={1}
+                        max={500}
+                        value={tqLimit}
+                        onChange={(e) => setTqLimit(Number(e.target.value) || 1)}
+                        className={inputClass}
+                      />
+                    </div>
+                  )}
+                  {tqConfig && <p className="text-sm font-bold leading-snug text-nx-muted">{t('ps.tq.keyNote')}</p>}
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div>
+                      <FieldLabel htmlFor="tq-pin">{t('ps.tq.pin')}</FieldLabel>
+                      <input
+                        id="tq-pin"
+                        type="password"
+                        inputMode="numeric"
+                        autoComplete="off"
+                        maxLength={PIN_MAX_LENGTH}
+                        value={tqPin}
+                        onChange={(e) => setTqPin(e.target.value.replace(/\D/g, ''))}
+                        aria-describedby="tq-pin-rule"
+                        className={inputClass}
+                      />
+                      <PinRuleHint id="tq-pin-rule" value={tqPin} />
+                    </div>
+                    <div>
+                      <FieldLabel htmlFor="tq-valid">{t('ps.tq.valid')}</FieldLabel>
+                      <SelectInput id="tq-valid" value={tqValid} onChange={(e) => setTqValid(e.target.value as TeacherQrValidity)}>
+                        <option value="10m">{t('ps.tq.v10')}</option>
+                        <option value="30m">{t('ps.tq.v30')}</option>
+                        <option value="today">{t('ps.tq.vToday')}</option>
+                      </SelectInput>
+                    </div>
+                  </div>
+                  <GameButton tone="purple" size="md" disabled={tqBusy || !!tqPinIssue || tqNothing} onClick={() => void handleMakeTopupQr()}>
+                    <QrCode size={20} strokeWidth={2.5} aria-hidden="true" />
+                    {t('ps.tq.make')}
+                  </GameButton>
+                  {tqMsg && (
+                    <p role="status" className="text-[15px] font-black leading-snug text-nx-purple-deep">
+                      {tqMsg}
+                    </p>
+                  )}
+                  {tqQr && (
+                    <div className="flex flex-col items-center gap-1.5 rounded-2xl bg-white p-3">
+                      <img src={tqQr.url} alt={t('ps.tq.alt')} data-teacher-qr-img="" className="h-[260px] w-[260px] max-w-full rounded-xl border-2 border-nx-edge" />
+                      <p role="timer" aria-live="off" className="text-base font-black text-nx-ink">
+                        {t('ps.tq.left', { t: formatLeft(tqQr.exp - clock) })}
+                      </p>
+                      <p className="text-center text-sm font-bold text-nx-muted">{t('ps.tq.show')}</p>
+                      <GameButton tone="white" size="sm" onClick={() => setTqQr(null)}>
+                        {t('ps.tq.hide')}
+                      </GameButton>
+                    </div>
+                  )}
+                </div>
+              )}
+            </section>
 
             {/* 儲存列：捲動時也固定在底部，橫向手機也看得到 */}
             <div className="sticky bottom-0 z-10 -mx-4 border-t-2 border-nx-edge bg-white px-4 py-3">

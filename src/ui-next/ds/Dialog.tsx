@@ -1,5 +1,5 @@
 import React from 'react';
-import { X } from 'lucide-react';
+import { Copy, Sparkles, Wrench, X } from 'lucide-react';
 import { t } from '../i18n/locale';
 import { cx } from '../tokens';
 import { IconButton } from './GameButton';
@@ -101,13 +101,34 @@ export function Sheet({
   );
 }
 
-// 輕量提示：live region 常駐（讀屏才會念出），只換文字
-export function Toast({ message }: { message: string | null }) {
+// 完成提示的模式外觀（與 parts/ModeBadge 一致）：做新的 = 綠色星星、修改 = 橘色扳手、複製再改 = 藍色複製
+const TOAST_MODE = {
+  new: { icon: Sparkles, box: 'border-nx-green/40 bg-nx-mint', fg: 'text-nx-green' },
+  edit: { icon: Wrench, box: 'border-nx-ember/40 bg-nx-orange', fg: 'text-nx-ember' },
+  copy: { icon: Copy, box: 'border-nx-blue/40 bg-nx-sky', fg: 'text-nx-blue' },
+} as const;
+export type ToastMode = keyof typeof TOAST_MODE;
+
+// 輕量提示：live region 常駐（讀屏才會念出），只換文字；mode = 施展魔法完成時依模式換顏色與圖示
+export function Toast({ message, mode }: { message: string | null; mode?: ToastMode | null }) {
+  const look = mode ? TOAST_MODE[mode] : null;
+  const Icon = look?.icon;
   return (
     <div role="status" aria-live="polite" className="pointer-events-none fixed left-1/2 top-[calc(env(safe-area-inset-top)+14px)] z-[60] max-w-[90vw] -translate-x-1/2">
       {message && (
-        <div className="nx-pop rounded-full border-2 border-nx-edge bg-white px-5 py-2.5 text-base font-black text-nx-ink shadow-nx-card">
-          {message}
+        <div
+          data-toast-mode={mode ?? undefined}
+          className={cx(
+            'nx-pop flex items-center gap-2 rounded-[22px] border-2 px-5 py-2.5 text-base font-black text-nx-ink shadow-nx-card',
+            look ? look.box : 'border-nx-edge bg-white'
+          )}
+        >
+          {Icon && (
+            <span aria-hidden="true" className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-white">
+              <Icon size={20} strokeWidth={2.5} fill="currentColor" fillOpacity={0.22} className={look!.fg} />
+            </span>
+          )}
+          <span>{message}</span>
         </div>
       )}
     </div>

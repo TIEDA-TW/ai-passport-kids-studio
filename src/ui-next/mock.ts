@@ -117,7 +117,7 @@ export function makeMockState(over: Partial<AppNextState> = {}): AppNextState {
     simStatus: 'running',
     simError: null,
     muted: false,
-    promptText: '小貓接住從天上掉下來的魚，接到一條加 10 分，碰到炸彈就結束。',
+    wishDrafts: { new: '小貓接住從天上掉下來的魚，接到一條加 10 分，碰到炸彈就結束。', edit: {} },
     specDraft: mockSpec,
     generation: { isGenerating: false, progress: null },
     scannedDrawings: mockDrawings,

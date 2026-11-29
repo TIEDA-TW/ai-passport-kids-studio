@@ -7,6 +7,8 @@ import type {
   ProjectRecording,
   RecordingTag,
   AppVersion,
+  CastResultInfo,
+  CastTarget,
   CustomBgmTrack,
   GameSpecDraft,
   GenerationMode,
@@ -30,6 +32,35 @@ export interface LevelInfo {
 
 export type CreateStyle = 'vibe' | 'spec';
 
+export type { CastTarget, CastResultInfo };
+
+/** 許願草稿：新作品一份、每個作品各一份（互不殘留） */
+export interface WishDrafts {
+  new: string;
+  edit: Record<string, string>;
+}
+
+export function draftOf(drafts: WishDrafts, target: CastTarget): string {
+  return target.kind === 'new' ? drafts.new : (drafts.edit[target.projectId] ?? '');
+}
+
+/** 許願畫面的導覽參數：'new' 或 'edit:<作品 id>'（目標跟著畫面走，不從堆疊推斷） */
+export function vibeParam(target: CastTarget): string {
+  return target.kind === 'new' ? 'new' : `edit:${target.projectId}`;
+}
+
+/** 解析許願畫面參數；沒有參數（例如測試直接堆疊 vibe）一律視為「做新的」 */
+export function targetFromParam(param: string | undefined): CastTarget {
+  if (param?.startsWith('edit:')) return { kind: 'edit', projectId: param.slice(5) };
+  return { kind: 'new' };
+}
+
+/** 老師補充次數 QR 的學生端結果（與 cryptoStorage 的 TeacherQrRedeemResult 對齊，介面只需要這些欄位） */
+export type TeacherQrOutcome =
+  | { ok: true; remaining: number; applied: { reset: boolean; dailyLimit: boolean; config: boolean } }
+  | { ok: false; reason: string; retryAfterMs?: number };
+export type TeacherQrReadiness = 'ready' | 'no-pin' | 'needs-unlock' | 'weak-pin';
+
 export interface GenerationState {
   isGenerating: boolean;
   progress: AgentProgressEvent | null;
@@ -43,6 +74,12 @@ export interface GenerationState {
   outcome?: 'success' | 'unverified' | 'error' | 'cancelled' | null;
   /** 這個版本沒有通過 AI 自己的試玩檢查（試玩畫面顯示「讓 AI 幫我修好它」） */
   unverified?: boolean;
+  /** 這次施展魔法的明確目標（生成畫面顯示「做新遊戲」或「正在修改《名稱》」） */
+  target?: CastTarget | null;
+  /** edit／copy：發起時那個作品的名稱 */
+  targetName?: string | null;
+  /** 完成後實際寫入的作品與版本（完成提示用） */
+  lastResult?: CastResultInfo | null;
 }
 
 /** 第二階段由 App.tsx 提供的真實狀態 */
@@ -63,7 +100,10 @@ export interface AppNextState {
   simError: SimErrorInfo | null;
   muted: boolean;
 
-  promptText: string;
+  /** 許願草稿（新作品與每個作品各一份） */
+  wishDrafts: WishDrafts;
+  /** 每個作品目前版本的縮圖（選「改哪一個作品」用；沒有縮圖時顯示佔位） */
+  projectThumbs?: Record<string, string | undefined>;
   specDraft: GameSpecDraft;
   generation: GenerationState;
 
@@ -95,10 +135,17 @@ export interface RecorderSavePayload {
 }
 
 export interface AppNextActions {
-  onPromptChange: (text: string) => void;
+  /** 改某個目標的許願草稿 */
+  onDraftChange: (target: CastTarget, text: string) => void;
   onSpecChange: (spec: GameSpecDraft) => void;
-  /** 「施展魔法」：由 App 決定用 promptText 或 specDraft 生成；mode = 做新遊戲或修改目前作品 */
-  onCast: (style: CreateStyle, mode?: 'create' | 'iterate') => void;
+  /** 「施展魔法」：一律帶明確目標（spec 只會是 new）；文字取該目標自己的草稿 */
+  onCast: (style: CreateStyle, target: CastTarget) => void;
+  /** 「改我的作品」選好作品：先切換成那個作品，再進入修改畫面（掌機、時光機、音樂都對得上） */
+  onSelectProject?: (projectId: string) => Promise<void> | void;
+  /** 學生端免解鎖：這台能不能用老師的補充次數 QR */
+  onCheckTeacherQr?: () => Promise<TeacherQrReadiness>;
+  /** 學生端免解鎖：驗證並套用老師的補充次數 QR（沒給就不顯示掃描入口） */
+  onRedeemTeacherQr?: (raw: string) => Promise<TeacherQrOutcome>;
   /** 生成中取消（可選；沒給就不顯示取消鈕） */
   onCancelGeneration?: () => void;
   onPickTemplate: (tpl: TemplateItem) => void;
@@ -120,8 +167,8 @@ export interface AppNextActions {
   onSaveRecording: (payload: RecorderSavePayload) => Promise<void> | void;
   onRemoveRecording: (id: string) => void;
   onUpdateRecording?: (id: string, patch: { name?: string; tag?: RecordingTag }) => void;
-  /** 語音輸入（Web Speech）；不支援時給 undefined */
-  onVoiceInput?: () => void;
+  /** 語音輸入（Web Speech）；說完的字加進「這個目標」的草稿；不支援時給 undefined */
+  onVoiceInput?: (target: CastTarget) => void;
   voiceListening?: boolean;
 
   /** 鎖頭按鈕：呼叫既有的家長驗證（ParentSettingsModal）。驗證通過後 App 把 parentUnlocked 設為 true */
@@ -150,6 +197,8 @@ export interface AppNextProps {
   notice?: { id: number; text: string } | null;
   /** App 要求切換到某個主選單（id 改變就切換一次） */
   navRequest?: { id: number; tab: import('./nav/stack').TabId } | null;
+  /** App 要求打開「今天的魔法次數」面板（例如送出時發現額度用完；id 改變就打開一次） */
+  quotaRequest?: { id: number } | null;
   /** 測試用：初始根畫面與其上預先堆疊的畫面 */
   initialRoot?: import('./nav/stack').ScreenId;
   initialScreens?: import('./nav/stack').ScreenId[];

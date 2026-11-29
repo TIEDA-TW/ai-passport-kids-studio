@@ -4,6 +4,8 @@ import React from 'react';
 export type ScreenId =
   | 'home'
   | 'create'
+  | 'createNew'
+  | 'pickProject'
   | 'vibe'
   | 'spec'
   | 'generating'
@@ -22,6 +24,8 @@ export function tabOf(id: ScreenId): TabId {
     case 'home':
       return 'home';
     case 'create':
+    case 'createNew':
+    case 'pickProject':
     case 'vibe':
     case 'spec':
     case 'generating':
@@ -59,7 +63,8 @@ export type StackAction =
   /** 生成完成：移除尾端的 vibe／spec／generating，確保最上層是 play（不讓「再改一下」越疊越深） */
   | { type: 'settle'; id: ScreenId };
 
-const TRANSIENT: ScreenId[] = ['vibe', 'spec', 'generating'];
+// 創作流程中的過渡畫面：生成完成後全部收掉，落在試玩（返回不會回到選擇畫面）
+const TRANSIENT: ScreenId[] = ['createNew', 'pickProject', 'vibe', 'spec', 'generating'];
 
 export function initialStack(root: ScreenId = 'home', extra: ScreenId[] = []): StackState {
   const ids = [root, ...extra];

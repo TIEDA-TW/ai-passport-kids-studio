@@ -236,6 +236,25 @@ export interface Project {
   updatedAt: number;
 }
 
+/**
+ * 施展魔法的「明確目標」：一定由畫面在送出時指定，不再從導覽堆疊或目前作品猜測。
+ * - new：做一個全新的作品（不帶任何既有作品的程式碼、圖片素材、名稱、音樂或錄音；完成後建立新作品）
+ * - edit：修改指定的那一個作品（完成後對它新增一個版本）
+ * - copy：以指定作品為底修改，但結果另存成新作品（原作品不會被改動）
+ */
+export type CastTarget = { kind: 'new' } | { kind: 'edit'; projectId: string } | { kind: 'copy'; projectId: string };
+
+/** 一次施展魔法完成後的結果（給完成提示用） */
+export interface CastResultInfo {
+  kind: CastTarget['kind'];
+  /** 實際寫入的作品 */
+  projectId: string;
+  projectName: string;
+  versionNumber: number;
+  /** copy：原作品名稱 */
+  sourceName?: string;
+}
+
 export interface TemplateItem {
   id: string;
   name: string;

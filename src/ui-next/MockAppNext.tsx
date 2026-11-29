@@ -11,7 +11,7 @@ const stages = (): AgentProgressEvent[] => [
   { step: 2, totalSteps: 3, label: t('magic.stage2'), detail: t('magic.stage2.doing') },
   { step: 3, totalSteps: 3, label: t('magic.stage3'), detail: t('magic.stage3.doing') },
 ];
-const VALID: ScreenId[] = ['home', 'create', 'vibe', 'spec', 'generating', 'play', 'backpack', 'music', 'recorder'];
+const VALID: ScreenId[] = ['home', 'create', 'createNew', 'pickProject', 'vibe', 'spec', 'generating', 'play', 'backpack', 'music', 'recorder'];
 
 // 第一階段 mock 外殼：用 useState 假裝 App.tsx 的狀態，驅動所有畫面
 // 測試網址參數：?next=1&screen=create,vibe（預先堆疊）&sim=error|booting|idle（模擬器狀態）
@@ -37,7 +37,13 @@ export function MockAppNext() {
   };
 
   const actions: AppNextActions = {
-    onPromptChange: (promptText) => patch({ promptText }),
+    onDraftChange: (target, text) =>
+      setState((s) => ({
+        ...s,
+        wishDrafts:
+          target.kind === 'new' ? { ...s.wishDrafts, new: text } : { ...s.wishDrafts, edit: { ...s.wishDrafts.edit, [target.projectId]: text } },
+      })),
+    onSelectProject: (id) => setState((s) => ({ ...s, currentProject: s.projects.find((p) => p.id === id) ?? s.currentProject })),
     onSpecChange: (specDraft) => patch({ specDraft }),
     onCast: startGeneration,
     onCancelGeneration: () => {

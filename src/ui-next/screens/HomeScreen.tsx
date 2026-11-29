@@ -10,6 +10,7 @@ import { Card } from '../ds/Surface';
 import { ScreenBody } from '../ds/Screen';
 import { t } from '../i18n/locale';
 import { levelHint } from '../level';
+import { OutOfMagicCard, QuotaPill } from '../parts/Quota';
 import type { NxHue } from '../tokens';
 import type { LevelInfo } from '../types';
 
@@ -25,6 +26,14 @@ export interface HomeScreenProps {
   templateCount: number;
   /** 手機版才在首頁顯示語言鍵與鎖頭（平板在側邊選單與頂部列） */
   showParentLock?: boolean;
+  /** 今天還能施展幾次魔法（膠囊；0 時顯示「今天的魔法用完了」卡片） */
+  remaining?: number;
+  /** 是否在首頁顯示剩餘次數膠囊（寬版頂部列已有膠囊時不重複；用完卡片仍會顯示） */
+  showQuotaPill?: boolean;
+  /** 點膠囊：打開次數面板（可掃描老師的 QR 碼） */
+  onOpenQuota?: () => void;
+  /** 額度用完卡片的「掃描老師的 QR 碼」 */
+  onScanTeacherQr?: () => void;
   onStartCreate: () => void;
   onContinue: () => void;
   onOpenLibrary: () => void;
@@ -52,11 +61,14 @@ export function HomeScreen(p: HomeScreenProps) {
         <h1 id="home-hero" className="nx-title text-[26px] font-black leading-tight text-nx-ink">
           {t('home.hero')}
         </h1>
+        {p.remaining !== undefined && p.showQuotaPill !== false && <QuotaPill remaining={p.remaining} onClick={p.onOpenQuota} className="self-start" />}
         <GameButton tone="grad" size="xl" fullWidth onClick={p.onStartCreate} className="!text-[22px]">
           <Rocket size={26} strokeWidth={2.4} fill="#FFC93C" className="text-nx-yellow" aria-hidden="true" />
           {t('home.start')}
         </GameButton>
       </section>
+
+      {p.remaining !== undefined && p.remaining <= 0 && <OutOfMagicCard onScan={p.onScanTeacherQr} />}
 
       {p.lastProject ? (
         <Card className="flex items-center gap-3 p-3">

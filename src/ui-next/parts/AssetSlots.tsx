@@ -17,6 +17,8 @@ interface Props {
   /** 寬版：多一格「從背包拿」 */
   onOpenBackpack?: () => void;
   variant?: 'compact' | 'wide';
+  /** 只顯示畫作格（做新遊戲時：音樂與錄音屬於某個作品，不帶進新作品） */
+  only?: 'drawing';
 }
 
 interface Info {
@@ -25,7 +27,7 @@ interface Info {
 }
 
 // 「帶上我的素材」：已選用的畫作／音樂／錄音是淡色卡（彩色圖示），沒有則顯示虛線新增格
-export function AssetSlots({ drawings, activeTrack, recordings, onPickDrawing, onPickMusic, onPickRecording, onOpenBackpack, variant = 'compact' }: Props) {
+export function AssetSlots({ drawings, activeTrack, recordings, onPickDrawing, onPickMusic, onPickRecording, onOpenBackpack, variant = 'compact', only }: Props) {
   const tall = variant === 'wide';
   const sel = drawings.filter((d) => d.selected);
   const d: Info | null = sel.length ? { text: sel[0].name, extra: sel.length - 1 } : null;
@@ -48,10 +50,10 @@ export function AssetSlots({ drawings, activeTrack, recordings, onPickDrawing, o
     </button>
   );
   return (
-    <div className={cx('grid gap-2', tall ? 'grid-cols-4' : 'grid-cols-3')}>
+    <div className={cx('grid gap-2', only ? 'grid-cols-3' : tall ? 'grid-cols-4' : 'grid-cols-3')}>
       {slot(t('slots.drawing'), d, Pencil, 'ember', 'bg-nx-orange', onPickDrawing)}
-      {slot(t('slots.music'), m, Music, 'purple', 'bg-nx-violet', onPickMusic)}
-      {slot(t('slots.recording'), r, Mic, 'rose', 'bg-nx-coral', onPickRecording)}
+      {!only && slot(t('slots.music'), m, Music, 'purple', 'bg-nx-violet', onPickMusic)}
+      {!only && slot(t('slots.recording'), r, Mic, 'rose', 'bg-nx-coral', onPickRecording)}
       {tall && onOpenBackpack && (
         <button type="button" onClick={onOpenBackpack} className={cx(cell, empty)}>
           <Glyph icon={Plus} hue="purple" size={24} filled={false} />
