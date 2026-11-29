@@ -104,7 +104,14 @@ export function wrapUsbDeviceAsSerialPort(device: UsbDeviceLike): SerialPort {
  * 只會彈出一個選擇視窗；使用者取消時拋出 SerialPortSelectionCancelledError。
  */
 export async function requestCrossPlatformSerialPort(options: SerialPortRequestOptions = {}): Promise<SerialPort> {
-  if (typeof navigator !== 'undefined' && 'serial' in navigator && navigator.serial) {
+  // Android：Chrome 在 Android 上也提供 navigator.serial，但只有系統設定成「公開有線序列埠」的裝置才會列出 USB 序列埠，
+  // 一般手機／平板永遠是空清單（Chromium「Intent to Ship: Web Serial API on Android」）。
+  // 因此 Android 一律優先走 WebUSB（直接以 USB 主機模式連 ESP32-C3 原生 USB 或 CH340），不走 Web Serial。
+  const isAndroid = typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent || '');
+  const hasUsb = typeof navigator !== 'undefined' && 'usb' in navigator && Boolean(navigator.usb);
+  const preferWebUsb = isAndroid && hasUsb;
+
+  if (!preferWebUsb && typeof navigator !== 'undefined' && 'serial' in navigator && navigator.serial) {
     try {
       return await navigator.serial.requestPort(options.anyDevice ? {} : { filters: DEFAULT_SERIAL_FILTERS });
     } catch (err) {

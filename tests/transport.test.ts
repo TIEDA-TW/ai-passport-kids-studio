@@ -88,6 +88,31 @@ describe('requestCrossPlatformSerialPort', () => {
     expect(filters).toContainEqual({ vendorId: 0x1a86 });
   });
 
+  it('Android：即使有 navigator.serial（Android 上通常列不出 USB 序列埠）也優先走 WebUSB', async () => {
+    const requestPort = vi.fn().mockResolvedValue({ id: 'serial' });
+    const requestDevice = vi.fn().mockResolvedValue({ vendorId: 0x303a, productId: 0x1001 });
+    stubNavigator({
+      userAgent: 'Mozilla/5.0 (Linux; Android 15; Pixel 8) AppleWebKit/537.36 Chrome/142.0 Mobile Safari/537.36',
+      serial: { requestPort },
+      usb: { requestDevice },
+    });
+    const port = (await serial.requestCrossPlatformSerialPort()) as unknown as { kind: string };
+    expect(requestPort).not.toHaveBeenCalled();
+    expect(requestDevice).toHaveBeenCalledTimes(1);
+    expect(port.kind).toBe('cdc');
+    await serial.requestCrossPlatformSerialPort({ anyDevice: true });
+    expect(requestDevice.mock.calls[1][0]).toEqual({ filters: [] });
+  });
+
+  it('桌機：同時有 Web Serial 與 WebUSB 時維持走 Web Serial', async () => {
+    const requestPort = vi.fn().mockResolvedValue({ id: 'serial' });
+    const requestDevice = vi.fn();
+    stubNavigator({ userAgent: 'Mozilla/5.0 (Windows NT 10.0) Chrome/142.0', serial: { requestPort }, usb: { requestDevice } });
+    await serial.requestCrossPlatformSerialPort();
+    expect(requestPort).toHaveBeenCalledTimes(1);
+    expect(requestDevice).not.toHaveBeenCalled();
+  });
+
   it('WebUSB：依 VID 選擇介面卡（CH340 → esptool WebUSBSerialPort；ESP32-C3 → CDC polyfill）', async () => {
     const requestDevice = vi
       .fn()
