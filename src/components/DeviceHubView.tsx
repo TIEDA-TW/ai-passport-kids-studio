@@ -7,6 +7,7 @@ import {
   FileCode2,
   FileJson,
   Flame,
+  Gauge,
   Loader2,
   Package,
   ScrollText,
@@ -20,7 +21,7 @@ import {
 import { triggerHaptic } from '../hooks/usePwaInstall';
 import { flashFullFirmwareOverUsb } from '../services/espFlasher';
 import type { PlatformMediaBundle } from '../services/mediaInjector';
-import { readDeviceBootLog, requestAiPassportPort, syncViaRawRepl } from '../services/mpremoteWeb';
+import { parsePerfLines, readDeviceBootLog, requestAiPassportPort, summarizePerf, syncViaRawRepl, type PerfSummary } from '../services/mpremoteWeb';
 import {
   detectDeviceCapabilities,
   formatDiagnostics,
@@ -120,7 +121,9 @@ export const DeviceHubView: React.FC<DeviceHubViewProps> = ({
   /** 完整安裝前的大人確認（會取代原廠系統與 Recovery） */
   const [confirmFull, setConfirmFull] = React.useState(false);
   const [bootLog, setBootLog] = React.useState<string | null>(null);
-  const [bootLogBusy, setBootLogBusy] = React.useState(false);
+  const [bootLogBusy, setBootLogBusy] = React.useState<false | 'boot' | 'perf'>(false);
+  // 「量測執行速度」：null = 還沒量；'none' = 錄到的訊息裡沒有 PERF 行
+  const [perf, setPerf] = React.useState<PerfSummary | 'none' | null>(null);
   const [copied, setCopied] = React.useState<'diag' | 'boot' | null>(null);
   // 快速同步失敗後「改用完整安裝」沿用同一個已授權的序列埠（open 不需要使用者手勢）
   const lastPort = React.useRef<PassportPort | null>(null);
@@ -258,23 +261,27 @@ export const DeviceHubView: React.FC<DeviceHubViewProps> = ({
     }
   };
 
-  // 給大人用的診斷：重新啟動掌機並記錄約 8 秒的開機訊息
-  const handleBootLog = async (anyDevice = false) => {
+  // 給大人用的診斷：重新啟動掌機並記錄約 8 秒的開機訊息；
+  // 「量測執行速度」錄 25 秒，把作品執行時每 2 秒一行的 ===PASSPORT_PERF=== 整理成摘要
+  const handleBootLog = async (anyDevice = false, measure = false) => {
     const port = await pickPort(anyDevice);
     if (!port) return;
     lastPort.current = port;
     setBusy(true);
-    setBootLogBusy(true);
+    setBootLogBusy(measure ? 'perf' : 'boot');
     setCopied(null);
+    setPerf(null);
     let live = '';
     setBootLog('');
     try {
       const res = await readDeviceBootLog(port, {
+        durationMs: measure ? 25000 : 8000,
         onText: (txt) => {
           live += txt;
           setBootLog(live);
         },
       });
+      if (measure) setPerf(summarizePerf(parsePerfLines(res.text)) ?? 'none');
       const header = [
         `USB: ${res.usbId}  adapter: ${res.adapter}  platform: ${res.platform}`,
         `reset: ${res.resetMethod}  bytes: ${res.bytes}`,
@@ -287,6 +294,15 @@ export const DeviceHubView: React.FC<DeviceHubViewProps> = ({
       setBusy(false);
     }
   };
+
+  const perfLines = (p: PerfSummary): string[] => [
+    t(p.bottleneck === 'smooth' ? 'hub.perf.smooth' : p.fps >= p.target * 0.6 ? 'hub.perf.abitSlow' : 'hub.perf.slow', { fps: String(p.fps), target: String(p.target) }),
+    t('hub.perf.split', { frame: String(p.frameMs), logic: String(p.logicMs), draw: String(p.drawMs), spi: String(p.spiMs), max: String(p.maxMs) }),
+    ...(p.worstFps < p.fps * 0.8 ? [t('hub.perf.worst', { fps: String(p.worstFps) })] : []),
+    t(`hub.perf.why.${p.bottleneck}`),
+    ...(p.rle > 0 ? [t('hub.perf.why.bitmaps')] : []),
+    ...(p.lowMemory ? [t('hub.perf.lowMem', { kb: String(Math.round(p.minFree / 1024)) })] : []),
+  ];
 
   const doCopy = async (which: 'diag' | 'boot', text: string) => {
     if (await copyText(text)) setCopied(which);
@@ -464,13 +480,27 @@ export const DeviceHubView: React.FC<DeviceHubViewProps> = ({
               <div className="space-y-2 pb-3">
                 <p className="text-[15px] font-bold leading-snug text-nx-muted">{t('hub.bootlog.desc')}</p>
                 <GameButton tone="white" size="md" fullWidth disabled={busy} onClick={() => void handleBootLog(showAllDevices)}>
-                  {bootLogBusy ? (
+                  {bootLogBusy === 'boot' ? (
                     <Loader2 size={20} className="shrink-0 animate-spin" aria-hidden="true" />
                   ) : (
                     <ScrollText size={20} className="shrink-0" aria-hidden="true" />
                   )}
-                  {bootLogBusy ? t('hub.bootlog.busy') : t('hub.bootlog.btn')}
+                  {bootLogBusy === 'boot' ? t('hub.bootlog.busy') : t('hub.bootlog.btn')}
                 </GameButton>
+                <p className="text-[15px] font-bold leading-snug text-nx-muted">{t('hub.perf.desc')}</p>
+                <GameButton tone="white" size="md" fullWidth disabled={busy} onClick={() => void handleBootLog(showAllDevices, true)}>
+                  {bootLogBusy === 'perf' ? (
+                    <Loader2 size={20} className="shrink-0 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <Gauge size={20} className="shrink-0" aria-hidden="true" />
+                  )}
+                  {bootLogBusy === 'perf' ? t('hub.perf.busy') : t('hub.perf.btn')}
+                </GameButton>
+                {perf !== null && (
+                  <div aria-live="polite" className="space-y-1 rounded-xl border-2 border-nx-edge bg-nx-tint p-2.5 text-[15px] font-bold leading-snug text-nx-ink">
+                    {perf === 'none' ? <p>{t('hub.perf.none')}</p> : perfLines(perf).map((l) => <p key={l}>{l}</p>)}
+                  </div>
+                )}
                 {bootLog !== null && (
                   <>
                     <pre
@@ -480,7 +510,11 @@ export const DeviceHubView: React.FC<DeviceHubViewProps> = ({
                       {bootLog}
                     </pre>
                     {!bootLogBusy && (
-                      <GameButton tone="white" size="sm" onClick={() => void doCopy('boot', bootLog)}>
+                      <GameButton
+                        tone="white"
+                        size="sm"
+                        onClick={() => void doCopy('boot', perf && perf !== 'none' ? [...perfLines(perf), '----', bootLog].join('\n') : bootLog)}
+                      >
                         <ClipboardCopy size={18} strokeWidth={2.5} aria-hidden="true" />
                         {copied === 'boot' ? t('hub.diag.copied') : t('hub.bootlog.copy')}
                       </GameButton>

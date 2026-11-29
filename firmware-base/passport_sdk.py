@@ -356,6 +356,21 @@ def _be565(color):
 # ---------------------------------------------------------------------------
 _GLYPH_SIZES = ((12, 1, 24), (16, 2, 32), (24, 4, 72))
 _OOM_FLAGS = {}
+# 效能統計（PERF 行用）：[0] 檔案讀取次數
+_PERF = [0]
+
+# ---------------------------------------------------------------------------
+# 效能設計（以 MicroPython WASM 跑實機 SDK 量測，見 tests/devicePerf.test.ts）：
+# 每條 32px 條帶都要把該帶的繪圖指令重播一次。舊版貼圖是「逐個 RLE run 呼叫一次 fill_rect」，
+# 一張 48px 角色約 600～1000 次 Python 迴圈，佔掉捲動遊戲 show() 時間的 75～85%。
+# 現在把貼圖轉成「調色盤索引 framebuf」（GS4／GS8，每像素 0.5／1 byte）快取起來，
+# 每條帶只要一次 C 原生 blit（附透明色鍵與調色盤）；字形也一樣（12/16/24px 原始點陣本來就是 MONO_HLSB）。
+# 快取有總量上限，超過時先淘汰最近 _BMP_FB_IDLE 幀沒用到的，仍放不下就退回舊的 RLE 畫法（畫面完全相同）。
+# ---------------------------------------------------------------------------
+_BMP_FB_BUDGET = 12288  # 貼圖 framebuf 快取總量上限（bytes）
+_BMP_FB_MAX_ONE = 4608  # 單張上限：48×48 GS8 = 2304、48×48×2 倍 GS4 = 4608
+_BMP_FB_IDLE = 30  # 超過預算時，可淘汰「最近 30 幀沒畫過」的貼圖
+_GLYPH_MAX = 200  # 字形快取上限（字數）
 
 
 def _report_oom(tag):
@@ -414,6 +429,8 @@ class _BinStore:
         return key in self._index()
 
     def _read(self, off, n):
+        # 開檔只發生在「第一次用到」某個字形／貼圖（之後都在 RAM 快取），PERF 行的 io= 會統計次數
+        _PERF[0] += 1
         try:
             with open(self._path, "rb") as f:
                 f.seek(off)
@@ -501,19 +518,29 @@ def _load_bitmap_table():
     return bitmaps
 
 
+_RINSET = {}
+
+
 def _round_inset(dy_idx, h, r):
-    """計算圓角矩形在第 dy_idx 列的左右內縮像素數"""
+    """計算圓角矩形在第 dy_idx 列的左右內縮像素數（同一半徑的結果查表，免每列開根號）"""
     if r <= 0:
         return 0
     if dy_idx < r:
         dy = (r - 1) - dy_idx
-        dx = int((r * r - dy * dy) ** 0.5)
-        return max(0, r - dx)
-    if dy_idx >= h - r:
+    elif dy_idx >= h - r:
         dy = dy_idx - (h - r)
-        dx = int((r * r - dy * dy) ** 0.5)
-        return max(0, r - dx)
-    return 0
+    else:
+        return 0
+    if 0 <= dy < r:
+        t = _RINSET.get(r)
+        if t is None:
+            t = tuple(max(0, r - int((r * r - k * k) ** 0.5)) for k in range(r))
+            if len(_RINSET) >= 16:
+                _RINSET.clear()
+            _RINSET[r] = t
+        return t[dy]
+    dx = int((r * r - dy * dy) ** 0.5)
+    return max(0, r - dx)
 
 
 class Display:
@@ -571,6 +598,27 @@ class Display:
             "-": (8, 8, 8, 8, 8),
         }
         self._last_band_sigs = [None] * self._nb
+        # 加速快取（見檔案開頭「效能設計」）
+        self._glyph_fb = {}
+        self._ascii_fb = {}
+        self._grad_cache = {}
+        self._bmp_fb = {}
+        self._bmp_fb_bytes = 0
+        self._bmp_wh = {}
+        self._fast = framebuf is not None
+        self._pal2 = None
+        if self._fast:
+            try:
+                self._pal2 = framebuf.FrameBuffer(bytearray(4), 2, 1, framebuf.RGB565)
+            except Exception:
+                self._fast = False
+        self._frame_no = 0
+        # PERF 統計：送出 bytes、blit 次數、show 微秒、其中 blit（SPI）微秒、貼圖退回 RLE 次數
+        self._pf_spi = 0
+        self._pf_blits = 0
+        self._pf_show_us = 0
+        self._pf_blit_us = 0
+        self._pf_rle = 0
         self._oom_banner()
 
     def _oom_banner(self):
@@ -587,6 +635,10 @@ class Display:
         self._bitmaps_hex = _load_bitmap_table()
         self._bitmap_cache.clear()
         self._glyph_bytes.clear()
+        self._glyph_fb = {}
+        self._bmp_fb = {}
+        self._bmp_fb_bytes = 0
+        self._bmp_wh = {}
         self._main_font_checked = True
 
     def _ensure_main_font(self):
@@ -636,27 +688,135 @@ class Display:
         except Exception:
             return None
 
+    def _glyph_put(self, key, raw):
+        # 舊版字形快取沒有上限（字多的作品會一直吃記憶體）；現在最多 _GLYPH_MAX 字，滿了才清空重來
+        if len(self._glyph_bytes) >= _GLYPH_MAX:
+            self._glyph_bytes.clear()
+            self._glyph_fb = {}
+        self._glyph_bytes[key] = raw
+
+    def _load_glyph(self, ch, px, table):
+        hex_data = table.get(ch)
+        raw = bytes.fromhex(hex_data) if hex_data else _FONT_BIN.glyph(ch, px)
+        # 存成 bytearray：framebuf.FrameBuffer 需要可寫入的緩衝區，字形可直接當 MONO_HLSB 點陣 blit
+        return bytearray(raw) if raw else None
+
     def _get_glyph_bytes(self, ch, px):
         key = (ch, px)
         raw = self._glyph_bytes.get(key)
         if raw is not None:
             return raw, px
         if px == 12 or px == 24:
-            hex_data = (self._g12 if px == 12 else self._g24).get(ch)
-            raw = bytes.fromhex(hex_data) if hex_data else _FONT_BIN.glyph(ch, px)
+            raw = self._load_glyph(ch, px, self._g12 if px == 12 else self._g24)
             if raw:
-                self._glyph_bytes[key] = raw
+                self._glyph_put(key, raw)
                 return raw, px
         # 退回 16px 字表（確保不缺字、不崩潰）
         key16 = (ch, 16)
         raw16 = self._glyph_bytes.get(key16)
         if raw16 is None:
-            hex16 = self._g16.get(ch)
-            raw16 = bytes.fromhex(hex16) if hex16 else _FONT_BIN.glyph(ch, 16)
+            raw16 = self._load_glyph(ch, 16, self._g16)
             if not raw16:
                 return None, 16
-            self._glyph_bytes[key16] = raw16
+            self._glyph_put(key16, raw16)
         return raw16, 16
+
+    def _glyph_frame(self, ch, px, mul, raw):
+        """把 12/16/24px 點陣（每列 MSB 在左）包成 MONO_HLSB framebuf；mul>1 時預先放大（只做一次）"""
+        key = (ch, px, mul)
+        gfb = self._glyph_fb.get(key)
+        if gfb is not None:
+            return gfb
+        try:
+            if mul == 1:
+                gfb = framebuf.FrameBuffer(raw, px, px, framebuf.MONO_HLSB)
+            else:
+                sz = px * mul
+                gfb = framebuf.FrameBuffer(bytearray(((sz + 7) // 8) * sz), sz, sz, framebuf.MONO_HLSB)
+                self._fb_bits(gfb, 0, sz, raw, px, 0, 0, 1, mul)
+        except MemoryError:
+            return None
+        self._glyph_fb[key] = gfb
+        return gfb
+
+    def _ascii_frame(self, cols, xs, ys):
+        """5×7 ASCII 字形：原始資料是「每欄一個位元組、bit0 在上」= MONO_VLSB；放大版預先畫成 MONO_HLSB"""
+        key = (cols, xs, ys)
+        afb = self._ascii_fb.get(key)
+        if afb is not None:
+            return afb
+        try:
+            n = len(cols)
+            if xs == 1 and ys == 1:
+                # 只取 bit0～6（舊畫法只畫 7 列）
+                afb = framebuf.FrameBuffer(bytearray([c & 0x7F for c in cols]), n, 8, framebuf.MONO_VLSB)
+            else:
+                w = n * xs
+                h = 7 * ys
+                afb = framebuf.FrameBuffer(bytearray(((w + 7) // 8) * h), w, h, framebuf.MONO_HLSB)
+                for ci in range(n):
+                    cbits = cols[ci]
+                    for ri in range(7):
+                        if cbits & (1 << ri):
+                            afb.fill_rect(ci * xs, ri * ys, xs, ys, 1)
+        except MemoryError:
+            return None
+        if len(self._ascii_fb) >= 128:
+            self._ascii_fb = {}
+        self._ascii_fb[key] = afb
+        return afb
+
+    def _bitmap_frame(self, key, dec, sc, flip_x):
+        """取得（必要時建立）貼圖的調色盤索引 framebuf：(src, palette_fb, 透明色鍵)。放不下時回傳 None 走 RLE"""
+        if not self._fast:
+            return None
+        w, h, pal_be, rows = dec
+        W = w * sc
+        H = h * sc
+        ncol = len(pal_be)
+        gs4 = ncol <= 16
+        nbytes = ((W + 1) // 2) * H if gs4 else W * H
+        if nbytes > _BMP_FB_MAX_ONE:
+            return None
+        if self._bmp_fb_bytes + nbytes > _BMP_FB_BUDGET:
+            # 只淘汰最近一段時間沒畫過的（例如切換場景後的舊角色）；正在用的不丟，避免每幀互相擠掉重建
+            old = self._frame_no - _BMP_FB_IDLE
+            for kk in list(self._bmp_fb):
+                e = self._bmp_fb[kk]
+                if e[4] < old:
+                    self._bmp_fb_bytes -= e[3]
+                    del self._bmp_fb[kk]
+            if self._bmp_fb_bytes + nbytes > _BMP_FB_BUDGET:
+                return None
+        try:
+            src = framebuf.FrameBuffer(bytearray(nbytes), W, H, framebuf.GS4_HMSB if gs4 else framebuf.GS8)
+            for ri in range(h):
+                col = 0
+                for b in rows[ri]:
+                    run = (b >> 5) + 1
+                    cidx = b & 0x1F
+                    if cidx != 0:
+                        x = (w - col - run) if flip_x else col
+                        src.fill_rect(x * sc, ri * sc, run * sc, sc, cidx)
+                    col += run
+            # 調色盤固定 32 格（RLE 索引最多 31），沒用到的格子與 0 號都填透明色鍵
+            used = set(pal_be[1:])
+            kc = 1
+            while kc in used:
+                kc += 1
+            pal = framebuf.FrameBuffer(bytearray(64), 32, 1, framebuf.RGB565)
+            pal.fill(kc)
+            for i in range(1, ncol):
+                pal.pixel(i, 0, pal_be[i])
+        except MemoryError:
+            return None
+        ent = [src, pal, kc, nbytes, self._frame_no]
+        self._bmp_fb[(key, sc, flip_x)] = ent
+        # 已有 framebuf 版本：丟掉 RLE 解碼結果（每張 48px 約 1.5 KB 的小 bytes 物件），只留寬高
+        self._bmp_wh[key] = (w, h)
+        self._bitmap_cache.pop(key, None)
+        self._bmp_fb_bytes += nbytes
+        return ent
 
     def _update_shake(self):
         now = time.ticks_ms()
@@ -862,7 +1022,7 @@ class Display:
             scale = kw["size"]
         key = str(name)
         sc = max(1, min(4, _to_int(round(_to_float(scale, 1.0)), 1)))
-        dec = self._get_decoded_bitmap(key)
+        dec = self._bmp_wh.get(key) or self._get_decoded_bitmap(key)
         bw = (dec[0] * sc) if dec else (32 * sc)
         bh = (dec[1] * sc) if dec else (32 * sc)
         px = _to_int(x) + self._shake_dx
@@ -1193,44 +1353,27 @@ class Display:
         x = max(0, min(self.WIDTH - w, mid - w // 2)) if w < self.WIDTH else 0
         self.text(text_str, x, y, color, size=size, bg=bg)
 
-    def _fb_draw_bitmap_2b(self, fb, y0, band_end, raw, rows, cx, y, col_be, mul):
-        for row in range(rows):
+    def _fb_bits(self, fb, y0, band_end, raw, n, cx, y, col_be, mul):
+        """逐列畫 n×n 點陣（每列 (n+7)//8 bytes、MSB 在左），連續的點合併成一次 fill_rect；
+        mul>1 時每點放大成 mul×mul。字形 framebuf 建立失敗（記憶體不足）時的備援畫法，也用來預先放大字形"""
+        st = (n + 7) // 8
+        top = 1 << (st * 8 - 1)
+        for row in range(n):
             ry = y + row * mul
             if ry + mul <= y0 or ry >= band_end:
                 continue
-            bits = (raw[row * 2] << 8) | raw[row * 2 + 1]
+            bits = 0
+            for i in range(st):
+                bits = (bits << 8) | raw[row * st + i]
             if bits == 0:
                 continue
             col = 0
-            while col < rows:
-                if bits & (0x8000 >> col):
+            while col < n:
+                if bits & (top >> col):
                     span = 1
-                    while col + span < rows and (bits & (0x8000 >> (col + span))):
+                    while col + span < n and (bits & (top >> (col + span))):
                         span += 1
-                    if mul == 1:
-                        fb.hline(cx + col, ry - y0, span, col_be)
-                    else:
-                        fb.fill_rect(cx + col * mul, ry - y0, span * mul, mul, col_be)
-                    col += span
-                else:
-                    col += 1
-
-    def _fb_draw_bitmap_24(self, fb, y0, band_end, raw, cx, y, col_be):
-        for row in range(24):
-            ry = y + row
-            if ry < y0 or ry >= band_end:
-                continue
-            base = row * 3
-            bits = (raw[base] << 16) | (raw[base + 1] << 8) | raw[base + 2]
-            if bits == 0:
-                continue
-            col = 0
-            while col < 24:
-                if bits & (1 << (23 - col)):
-                    span = 1
-                    while col + span < 24 and (bits & (1 << (23 - (col + span)))):
-                        span += 1
-                    fb.hline(cx + col, ry - y0, span, col_be)
+                    fb.fill_rect(cx + col * mul, ry - y0, span * mul, mul, col_be)
                     col += span
                 else:
                     col += 1
@@ -1247,6 +1390,12 @@ class Display:
 
         cx = x
         band_end = y0 + self._bh
+        # 共用的 2 格調色盤：0 = 透明色鍵（與字色不同即可）、1 = 字色；字形 framebuf 經它 blit 到條帶
+        pal = self._pal2 if self._fast else None
+        key = col_be ^ 1
+        if pal is not None:
+            pal.pixel(0, 0, key)
+            pal.pixel(1, 0, col_be)
         for ch in txt:
             if ord(ch) > 127:
                 if bg_be is not None:
@@ -1255,11 +1404,14 @@ class Display:
                     if bg_y1 > bg_y0:
                         fb.fill_rect(cx, bg_y0 - y0, cjk_adv, bg_y1 - bg_y0, bg_be)
                 raw, actual_px = self._get_glyph_bytes(ch, px)
-                if raw:
-                    if actual_px == 24:
-                        self._fb_draw_bitmap_24(fb, y0, band_end, raw, cx, y, col_be)
-                    elif actual_px == 12:
-                        self._fb_draw_bitmap_2b(fb, y0, band_end, raw, 12, cx, y, col_be, 1)
+                gfb = None
+                if raw and pal is not None and (actual_px == px or (actual_px == 16 and px != 24)):
+                    gfb = self._glyph_frame(ch, actual_px, mul if actual_px == 16 else 1, raw)
+                if gfb is not None:
+                    fb.blit(gfb, cx, y - y0, key, pal)
+                elif raw:
+                    if actual_px != 16:
+                        self._fb_bits(fb, y0, band_end, raw, actual_px, cx, y, col_be, 1)
                     elif px == 24:
                         # 若 24px 缺該字元，從 16px 約 1.5 倍放大
                         for row in range(16):
@@ -1278,7 +1430,7 @@ class Display:
                                     pw = ((col + 1) * 3) // 2 - (col * 3) // 2
                                     fb.fill_rect(px0, sy0 - y0, pw, sy1 - sy0, col_be)
                     else:
-                        self._fb_draw_bitmap_2b(fb, y0, band_end, raw, 16, cx, y, col_be, mul)
+                        self._fb_bits(fb, y0, band_end, raw, 16, cx, y, col_be, mul)
                 else:
                     # 缺字方框也裁切至目前 32px 條帶範圍，防止跨條帶出現負座標
                     bx = cx + 1
@@ -1314,7 +1466,10 @@ class Display:
                     sy1 = band_end if by1 > band_end else by1
                     if sy1 > sy0:
                         fb.fill_rect(cx, sy0 - y0, ascii_adv, sy1 - sy0, bg_be)
-                if cols:
+                afb = self._ascii_frame(cols, xscale, yscale) if (cols and pal is not None) else None
+                if afb is not None:
+                    fb.blit(afb, cx, y + y_off - y0, key, pal)
+                elif cols:
                     for ci, cbits in enumerate(cols):
                         if cbits == 0:
                             continue
@@ -1404,7 +1559,25 @@ class Display:
             b_be = None if border is None else _be565(border)
             y_start = y0 if ry < y0 else ry
             y_stop = band_end if ry + rh > band_end else ry + rh
+            # 中段（圓角以外、且不是第一／最後一列）每列都一樣：整塊 fill_rect＋左右邊各一條直線，不必逐列迴圈
+            m0 = ry + (rad if rad > 1 else 1)
+            m1 = ry + rh - (rad if rad > 1 else 1)
+            if m0 < y_start:
+                m0 = y_start
+            if m1 > y_stop:
+                m1 = y_stop
+            if m1 > m0:
+                if fill:
+                    fb.fill_rect(rx, m0 - y0, rw, m1 - m0, col_be)
+                if not fill or b_be is not None:
+                    edge_be = b_be if b_be is not None else col_be
+                    fb.fill_rect(rx, m0 - y0, 1, m1 - m0, edge_be)
+                    fb.fill_rect(rx + rw - 1, m0 - y0, 1, m1 - m0, edge_be)
+            else:
+                m0 = m1 = y_stop
             for py in range(y_start, y_stop):
+                if m0 <= py < m1:
+                    continue
                 dy_idx = py - ry
                 inset = _round_inset(dy_idx, rh, rad)
                 span_x = rx + inset
@@ -1427,26 +1600,58 @@ class Display:
                         fb.pixel(span_x + span_w - 1, py - y0, edge_be)
         elif op == 7:  # gradient_v
             gx, gy, gw, gh, c_top, c_bot = cmd[3], cmd[4], cmd[5], cmd[6], cmd[7], cmd[8]
-            r1, g1, b1 = (c_top >> 11) & 0x1F, (c_top >> 5) & 0x3F, c_top & 0x1F
-            r2, g2, b2 = (c_bot >> 11) & 0x1F, (c_bot >> 5) & 0x3F, c_bot & 0x1F
-            denom = max(1, gh - 1)
-            y_start = y0 if gy < y0 else gy
-            y_stop = band_end if gy + gh > band_end else gy + gh
-            for py in range(y_start, y_stop):
-                t_num = py - gy
-                rr = r1 + ((r2 - r1) * t_num) // denom
-                gg = g1 + ((g2 - g1) * t_num) // denom
-                bb = b1 + ((b2 - b1) * t_num) // denom
-                fb.hline(gx, py - y0, gw, _be565((rr << 11) | (gg << 5) | bb))
+            # RGB565 漸層相鄰多列顏色相同：預先算成「同色區段」(起始列, 列數, 顏色) 快取，每段一次 fill_rect
+            gkey = (gh, c_top, c_bot)
+            runs = self._grad_cache.get(gkey)
+            if runs is None:
+                r1, g1, b1 = (c_top >> 11) & 0x1F, (c_top >> 5) & 0x3F, c_top & 0x1F
+                r2, g2, b2 = (c_bot >> 11) & 0x1F, (c_bot >> 5) & 0x3F, c_bot & 0x1F
+                denom = max(1, gh - 1)
+                runs = []
+                prev = -1
+                for t_num in range(gh):
+                    rr = r1 + ((r2 - r1) * t_num) // denom
+                    gg = g1 + ((g2 - g1) * t_num) // denom
+                    bb = b1 + ((b2 - b1) * t_num) // denom
+                    c = _be565((rr << 11) | (gg << 5) | bb)
+                    if c == prev:
+                        runs[-1][1] += 1
+                    else:
+                        runs.append([t_num, 1, c])
+                        prev = c
+                runs = tuple(tuple(r) for r in runs)
+                if len(self._grad_cache) >= 8:
+                    self._grad_cache = {}
+                self._grad_cache[gkey] = runs
+            for s, n, c in runs:
+                a = gy + s
+                if a >= band_end:
+                    break
+                b = a + n
+                if a < y0:
+                    a = y0
+                if b > band_end:
+                    b = band_end
+                if b > a:
+                    fb.fill_rect(gx, a - y0, gw, b - a, c)
         elif op == 8:  # bitmap / asset (RLE 全彩掌機貼圖)
             key, bx, by, sc, flip_x = cmd[3], cmd[4], cmd[5], cmd[6], cmd[7]
-            dec = self._get_decoded_bitmap(key)
-            if dec is None:
-                # 找不到貼圖時安全畫一個小菱形佔位不中斷程式
-                cy_loc = by + 16 * sc - y0
-                if 0 <= cy_loc < self._bh and 0 <= bx + 16 * sc < self.WIDTH:
-                    fb.rect(max(0, bx + 8), max(0, cy_loc - 6), 12, 12, _be565(GOLD))
+            ent = self._bmp_fb.get((key, sc, flip_x))
+            if ent is None:
+                dec = self._get_decoded_bitmap(key)
+                if dec is None:
+                    # 找不到貼圖時安全畫一個小菱形佔位不中斷程式
+                    cy_loc = by + 16 * sc - y0
+                    if 0 <= cy_loc < self._bh and 0 <= bx + 16 * sc < self.WIDTH:
+                        fb.rect(max(0, bx + 8), max(0, cy_loc - 6), 12, 12, _be565(GOLD))
+                    return
+                ent = self._bitmap_frame(key, dec, sc, flip_x)
+            if ent is not None:
+                ent[4] = self._frame_no
+                # 一次 C 原生 blit：索引 0 與未用到的格子都對應到色鍵 → 透明；framebuf 會自行裁切到條帶範圍
+                fb.blit(ent[0], bx, by - y0, ent[2], ent[1])
                 return
+            self._pf_rle += 1
             w, h, pal_be, rows = dec
             for ri in range(h):
                 py = by + ri * sc
@@ -1477,9 +1682,12 @@ class Display:
         self._pending_flush = False
         if not self._lcd or self._fb is None:
             return
+        t_show = time.ticks_us()
+        self._frame_no += 1
         fb = self._fb
         bg_be = _be565(self._bg)
         cmds = self._cmds
+        nbytes = len(self._band_buf)
 
         for band_idx in range(self._nb):
             buttons.sample()
@@ -1487,16 +1695,22 @@ class Display:
             y0 = band_idx * self._bh
             y1 = y0 + self._bh
             band_cmds = [c for c in cmds if c[1] > y0 and c[0] < y1]
+            # 差異更新：這條帶的背景色與指令跟上一幀完全一樣就不重畫、不送 SPI（靜態 HUD、沒變的背景）
             sig = (self._bg, tuple(band_cmds))
             if sig == self._last_band_sigs[band_idx]:
                 continue
             fb.fill(bg_be)
             for cmd in band_cmds:
                 self._fb_draw_cmd(fb, y0, cmd)
+            t_blit = time.ticks_us()
             self._lcd.blit(self._band_buf, 0, y0, self.WIDTH, self._bh)
+            self._pf_blit_us += time.ticks_diff(time.ticks_us(), t_blit)
+            self._pf_spi += nbytes
+            self._pf_blits += 1
             self._last_band_sigs[band_idx] = sig
             if _OOM_FLAGS and y1 >= self.HEIGHT:
                 self._oom_banner()
+        self._pf_show_us += time.ticks_diff(time.ticks_us(), t_show)
 
 
 class Buttons:
@@ -1583,8 +1797,9 @@ _SFX_PRESETS = {
 #    避免整頁重繪 (~數十 ms) 期間緩衝見底。代價：若使用者 on_frame 本身卡超過約 60 ms，
 #    音樂會出現短暫斷音（不會當機、不會阻塞）。
 # 4. TX ibuf 由 2048 提高到 4096（128 ms，多佔約 2 KB 內部 RAM），預存 64 ms：
-#    音效 (beep/sfx) 仍是阻塞寫入、會排在已預存的音樂之後，最多延遲約 64 ms，且播音效時
-#    音樂時間軸順延（不混音，C3 沒有多餘 CPU 做即時混音）。
+#    音效 (beep/sfx) 排進佇列、由同一個幫浦非阻塞寫入（有音效時預存到 100 ms），會排在已預存的音樂之後，
+#    最多延遲約 64 ms，且播音效時音樂時間軸順延（不混音，C3 沒有多餘 CPU 做即時混音）。
+#    舊版音效是阻塞寫入，長一點的音效（jump／coin／gameover）會讓主迴圈卡住 50～350 ms。
 # 5. 方波以「整數個週期的快取波形」產生，修正舊版 half_period 整數除法造成高音偏高
 #    （C6 舊版約 1143 Hz、新版誤差 < 0.3%），並以 LRU 快取最多 8 組波形避免 GC 抖動。
 # 6. 麥克風與喇叭共用 I2S(0)：只要 mic.level() 在最近 _MIC_HOLD_MS 內被呼叫過，
@@ -1596,6 +1811,7 @@ _SR = 16000
 _BPMS = 32
 _TX_IBUF = 4096
 _AHEAD_MS = 64
+_SFX_AHEAD_MS = 100  # 有音效排隊時預存到 100 ms（DMA 緩衝 128 ms，留 28 ms 餘裕確保 write 不阻塞）
 _CHUNK = 1024
 _WAVE_TARGET = 256
 _WAVE_CACHE = 8
@@ -1686,6 +1902,11 @@ class Audio:
         self._clip_id = None
         self._clip_t0 = 0
         self._clip_buf = None
+        # 音效佇列：[(波形或 None=靜音, 剩餘 bytes), ...]，由幫浦非阻塞地寫入（見 _queue_sfx）
+        self._sfx_q = []
+        self._sfx_pos = 0
+        self._sfx_until = self._buf_end
+        self._sfx_wrote = False
         try:
             if ES8311 is not None:
                 self._codec = ES8311()
@@ -1703,6 +1924,7 @@ class Audio:
             except Exception:
                 pass
             self._tx = None
+        self._sfx_q = []
         self._mark_empty()
 
     def _ensure_tx(self):
@@ -1744,22 +1966,11 @@ class Audio:
             self._wave_keys.append(key)
         return w
 
-    def _write_tone(self, tx, freq, ms, amp=_SFX_AMP):
-        """阻塞寫入一段方波（僅供短音效使用），回傳寫入 bytes 數"""
-        wave = self._wave(freq, amp)
-        total = max(64, int(_SR * max(15, min(500, int(ms))) // 1000)) * 2
-        mv = memoryview(wave)
-        size = len(wave)
-        left = total
-        while left > 0:
-            n = size if left > size else left
-            tx.write(mv[:n])
-            left -= n
-        return total
-
     # ---------- 音效 ----------
     def mute(self, value=True):
         self._muted = bool(value)
+        if self._muted:
+            self._sfx_q = []
         if self._muted:
             self._close_clip()
 
@@ -1768,16 +1979,32 @@ class Audio:
             ms = kw["duration"]
         if self._muted or not self._ready:
             return
+        self._q_tone(_to_int(freq, 880), _to_int(ms, 120))
+        self._q_silence(len(self._silence))
+        self._kick()
+
+    # ---------- 非阻塞音效 ----------
+    # 舊版音效直接阻塞寫入 I2S：寫入量一超過 DMA 緩衝（128 ms）就要等喇叭播完才返回，
+    # 例如 sfx("jump") 約 120 ms＋已預存的 64 ms 音樂 → 主迴圈卡住約 55 ms；"coin" 約 70 ms、"gameover"／"win" 約 350 ms，
+    # 剛好發生在「按下按鍵、角色跳起來」那一刻，畫面會頓一下。現在音效排進佇列，先立刻補到約 _SFX_AHEAD_MS，
+    # 剩下的由幫浦（主迴圈與每條帶）陸續補上，write() 永遠小於緩衝剩餘空間、不會阻塞。聲音內容與順序不變。
+    def _q_tone(self, freq, ms, amp=_SFX_AMP):
+        total = max(64, int(_SR * max(15, min(500, int(ms))) // 1000)) * 2
+        self._sfx_q.append((self._wave(freq, amp), total))
+
+    def _q_silence(self, nbytes):
+        if nbytes > 0:
+            self._sfx_q.append((None, nbytes & ~1))
+
+    def _kick(self):
         try:
-            tx = self._ensure_tx()
-            if tx is None:
+            if self._ensure_tx() is None:
+                self._sfx_q = []
                 return
-            t0 = time.ticks_ms()
-            n = self._write_tone(tx, _to_int(freq, 880), _to_int(ms, 120))
-            tx.write(self._silence)
-            self._account(t0, n + len(self._silence))
         except Exception:
-            pass
+            self._sfx_q = []
+            return
+        self._pump()
 
     def sweep(self, hz_start=440, hz_end=880, ms=120, **kw):
         """線性掃頻滑音（適合跳躍、受傷與升級音效）"""
@@ -1785,33 +2012,32 @@ class Audio:
             ms = kw["duration"]
         if self._muted or not self._ready:
             return
-        try:
-            tx = self._ensure_tx()
-            if tx is None:
-                return
-            t0 = time.ticks_ms()
-            steps = 8
-            seg_ms = max(15, _to_int(ms, 120) // steps)
-            f0, f1 = _to_int(hz_start, 440), _to_int(hz_end, 880)
-            n = 0
-            for idx in range(steps):
-                cur_f = f0 + ((f1 - f0) * idx) // (steps - 1)
-                n += self._write_tone(tx, cur_f, seg_ms)
-            tx.write(self._silence)
-            self._account(t0, n + len(self._silence))
-        except Exception:
-            pass
+        steps = 8
+        seg_ms = max(15, _to_int(ms, 120) // steps)
+        f0, f1 = _to_int(hz_start, 440), _to_int(hz_end, 880)
+        for idx in range(steps):
+            self._q_tone(f0 + ((f1 - f0) * idx) // (steps - 1), seg_ms)
+        self._q_silence(len(self._silence))
+        self._kick()
 
     def play_melody(self, notes):
         if not isinstance(notes, (tuple, list)):
+            return
+        if self._muted or not self._ready:
             return
         for item in notes:
             if isinstance(item, (tuple, list)) and len(item) >= 2:
                 f, d = _to_int(item[0], 0), max(10, _to_int(item[1], 80))
                 if f > 0:
-                    self.beep(f, d)
+                    self._q_tone(f, d)
+                    self._q_silence(len(self._silence))
                 else:
-                    time.sleep_ms(d)
+                    # 休止符：排入等長靜音（舊版 time.sleep_ms 會讓整個遊戲停住）
+                    self._q_silence(min(2000, d) * _BPMS)
+        self._kick()
+
+    def _sfx_busy(self):
+        return bool(self._sfx_q) or time.ticks_diff(self._sfx_until, time.ticks_ms()) > 0
 
     def sfx(self, name):
         """播放內建復古掌機音效 (click/jump/coin/hit/gameover/win/start/powerup)
@@ -2031,6 +2257,28 @@ class Audio:
 
     def _fill(self, tx, maxb):
         """寫入至多 maxb bytes（不阻塞），回傳實際寫入量；0 = 目前沒有東西要播"""
+        q = self._sfx_q
+        if q:
+            # 音效優先（與舊版相同：音效播放時背景音樂時間軸順延、錄音片段稍後接續）
+            wave, left = q[0]
+            if wave is None:
+                n = min(maxb, left, len(self._zeros))
+                tx.write(memoryview(self._zeros)[:n])
+            else:
+                size = len(wave)
+                p = self._sfx_pos
+                n = min(maxb, left, size - p)
+                tx.write(memoryview(wave)[p:p + n])
+                p += n
+                self._sfx_pos = 0 if p >= size else p
+            left -= n
+            if left <= 0:
+                q.pop(0)
+                self._sfx_pos = 0
+            else:
+                q[0] = (wave, left)
+            self._sfx_wrote = True
+            return n
         if self._clip_f is not None:
             mv = memoryview(self._clip_buf)
             want = min(maxb, len(self._clip_buf)) & ~1
@@ -2067,20 +2315,22 @@ class Audio:
         """補滿 I2S 緩衝至約 _AHEAD_MS（主迴圈與 display.show 條帶間呼叫，單次最多 _CHUNK bytes）"""
         if self._muted or not self._ready:
             return 0
-        if self._clip_f is None and not self._bgm_active:
+        sfx = bool(self._sfx_q)
+        if not sfx and self._clip_f is None and not self._bgm_active:
             return 0
         now = time.ticks_ms() if now_ms is None else now_ms
-        if time.ticks_diff(now, mic._last_use) < _MIC_HOLD_MS:
+        # 麥克風使用中只暫停背景音樂與錄音；已排隊的音效照常播完（mic.level 在音效播放期間不會搶 I2S）
+        if not sfx and time.ticks_diff(now, mic._last_use) < _MIC_HOLD_MS:
             return 0
         ahead = time.ticks_diff(self._buf_end, now)
         if ahead < 0:
             ahead = 0
             self._buf_end = now
             self._buf_rem = 0
-        room = (_AHEAD_MS - ahead) * _BPMS - self._buf_rem
+        room = ((_SFX_AHEAD_MS if sfx else _AHEAD_MS) - ahead) * _BPMS - self._buf_rem
         if room < 256:
             return 0
-        if room > _CHUNK:
+        if not sfx and room > _CHUNK:
             room = _CHUNK
         room &= ~1
         try:
@@ -2088,13 +2338,18 @@ class Audio:
             if tx is None:
                 return 0
             written = 0
+            self._sfx_wrote = False
             while written < room:
-                n = self._fill(tx, room - written)
+                # 單次 write 不超過 _CHUNK（音效一次補較多時分成數次，每次都小於緩衝剩餘空間）
+                want = room - written
+                n = self._fill(tx, want if want < _CHUNK else _CHUNK)
                 if n <= 0:
                     break
                 written += n
             if written:
                 self._account(now, written)
+                if self._sfx_wrote:
+                    self._sfx_until = self._buf_end
             return written
         except Exception:
             return 0
@@ -2153,6 +2408,10 @@ class Mic:
     def level(self):
         """讀取當前環境音量並映射為 0~100 整數，供吹氣／喊叫互動遊戲使用"""
         self._last_use = time.ticks_ms()
+        # 音效還在播（喇叭與麥克風共用 I2S(0)）：先不切換成錄音，回傳上一次的音量，讓音效完整播完
+        # （舊版在下一幀就把 TX 關掉，音效被截斷；而且喇叭聲音本來就會干擾麥克風音量）
+        if audio._tx is not None and audio._sfx_busy():
+            return self._smooth
         try:
             rx = self._ensure_rx()
             if rx is None:
@@ -2233,14 +2492,61 @@ def _clear_crash_flag():
         pass
 
 
+_PERF_EVERY_MS = 2000
+
+
+def _perf_reset(st):
+    # st = [開始 ms, 幀數, 幀總微秒, 最大微秒, 落後幀數, 開始時的 io 次數, gc 次數, 是否輸出]
+    st[0] = time.ticks_ms()
+    st[1] = st[2] = st[3] = st[4] = st[6] = 0
+    st[5] = _PERF[0]
+    d = display
+    d._pf_spi = d._pf_blits = d._pf_show_us = d._pf_blit_us = d._pf_rle = 0
+
+
+def _perf_line(st, target):
+    """每 2 秒從 USB 印一行 ===PASSPORT_PERF===（給「量測執行速度」整理成摘要）。
+    成本：每幀 2 次 ticks_us 與幾個整數加法；每 2 秒一次字串格式化與 print。
+    預設開啟；掌機根目錄有 /noperf 檔就關閉。若某次 print 卡超過 20 ms（例如 USB 輸出塞住）就自動停用，
+    不會讓遊戲因為印統計而變慢。"""
+    span = time.ticks_diff(time.ticks_ms(), st[0])
+    n = st[1]
+    if span < _PERF_EVERY_MS:
+        return
+    if st[7] and n:
+        d = display
+        show_ms = d._pf_show_us // n // 1000
+        spi_ms = d._pf_blit_us // n // 1000
+        frame_ms = st[2] // n // 1000
+        line = "===PASSPORT_PERF=== fps=%d.%d target=%d frame_ms=%d max_ms=%d logic_ms=%d draw_ms=%d spi_ms=%d spi_kb=%d bands=%d.%d io=%d gc=%d late=%d rle=%d bmp_kb=%d free=%d" % (
+            n * 1000 // span, (n * 10000 // span) % 10, target,
+            frame_ms, st[3] // 1000, max(0, frame_ms - show_ms), max(0, show_ms - spi_ms), spi_ms,
+            d._pf_spi // n // 1024, d._pf_blits // n, (d._pf_blits * 10 // n) % 10,
+            _PERF[0] - st[5], st[6], st[4], d._pf_rle, d._bmp_fb_bytes // 1024, gc.mem_free())
+        t = time.ticks_ms()
+        print(line)
+        if time.ticks_diff(time.ticks_ms(), t) > 20:
+            st[7] = False
+    _perf_reset(st)
+
+
 def start(on_frame=None, on_button=None, fps=20):
     """統一事件迴圈：排空佇列所有按鍵、驅動雙緩衝繪圖、定期 GC 與穩定後清除崩潰計數"""
     display.reload_fonts()
-    interval = max(16, int(1000 / max(1, min(30, _to_int(fps, 20)))))
+    fps_v = max(1, min(30, _to_int(fps, 20)))
+    interval = max(16, int(1000 / fps_v))
     boot_at = time.ticks_ms()
     last_frame = boot_at
     cleared = False
     frame_count = 0
+    perf = [0, 0, 0, 0, 0, 0, 0, True]
+    try:
+        import os
+        os.stat("/noperf")
+        perf[7] = False
+    except Exception:
+        pass
+    _perf_reset(perf)
 
     while True:
         now = time.ticks_ms()
@@ -2257,6 +2563,7 @@ def start(on_frame=None, on_button=None, fps=20):
         dt = time.ticks_diff(now, last_frame)
         if dt >= interval:
             last_frame = now
+            t_us = time.ticks_us()
             if on_frame is not None:
                 on_frame(dt)
             if display._pending_flush:
@@ -2264,10 +2571,22 @@ def start(on_frame=None, on_button=None, fps=20):
             frame_count += 1
             if frame_count % 40 == 0:
                 gc.collect()
+                perf[6] += 1
+            us = time.ticks_diff(time.ticks_us(), t_us)
+            perf[1] += 1
+            perf[2] += us
+            if us > perf[3]:
+                perf[3] = us
+            if dt > interval + 15:
+                perf[4] += 1
+            _perf_line(perf, fps_v)
 
         # 用最新時間補音訊緩衝（on_frame / show 可能已耗掉數十 ms）
         audio._pump()
-        time.sleep_ms(10)
+        # 只睡到下一幀該開始的時間（最多 10 ms，好讓按鍵與音訊持續被輪詢）；
+        # 舊版固定睡 10 ms，畫面已經落後時每幀還會再多等 10 ms。至少睡 1 ms 讓出 CPU 給 USB／系統工作。
+        rest = interval - time.ticks_diff(time.ticks_ms(), last_frame)
+        time.sleep_ms(10 if rest > 10 else (rest if rest > 1 else 1))
 
 
 def _platform_setup(bgm=None, library=None, clips=None, autostart=None):

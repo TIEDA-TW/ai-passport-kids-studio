@@ -259,6 +259,7 @@ ${PASSPORT_SAFETY_RULES}
 4. 嚴禁使用未內建的第三方 CPython 套件（禁止 numpy、pandas、pygame、tkinter、requests、PIL、matplotlib、asyncio、threading 等）。只能使用 MicroPython 標準內建模組（random、math、time、json、gc、collections）與 \`passport\` 模組；掌機上**沒有** datetime、copy、itertools、functools、enum、typing、dataclasses、statistics、string，也沒有 random.shuffle／random.choices／random.sample、math.hypot／math.gcd、str.zfill／ljust／rjust。
 5. 嚴禁在主執行緒寫未讓出控制權的 \`while True:\` 死迴圈或 \`time.sleep\` 阻塞超過 100ms，必須統一使用 \`passport.start(on_frame, on_button, fps=20)\` 事件迴圈！
 6. 重要 Python 語法規範：任何函式內只要修改頂層模組變數（例如 \`score += 1\` 或 \`state = "play"\`），開頭必須宣告 \`global score, state\`，絕不可觸發 \`UnboundLocalError\`！
+7. 實機流暢度：螢幕以 32 列為一條帶做差異更新，內容沒變的條帶不重畫也不傳送，所以 HUD 與背景沒變就幾乎不花時間。遊玩畫面中同時出現的不同貼圖控制在約 5 張 48px（或 10 張 32px）以內；\`scale=2\` 以上的大貼圖只用在標題／結算等靜止畫面，遊玩中的角色用 \`scale=1\`；不需要變的東西不要每幀改變（例如每幀換色的閃爍字、毫秒計時），\`fps\` 用 15～20 即可。
 
 【唯一允許使用的硬體 SDK：passport 模組完整 API】
 必須在程式碼最上方 \`import passport\`：

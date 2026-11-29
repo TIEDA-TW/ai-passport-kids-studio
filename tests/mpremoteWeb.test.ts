@@ -27,7 +27,7 @@ vi.mock('../src/services/serialTransport', async (importOriginal) => ({
   },
 }));
 
-const { syncViaRawRepl, RawReplSession, extractDeviceTraceback, classifyProbeResponse, readDeviceBootLog } = await import(
+const { syncViaRawRepl, RawReplSession, extractDeviceTraceback, classifyProbeResponse, readDeviceBootLog, parsePerfLines, summarizePerf } = await import(
   '../src/services/mpremoteWeb'
 );
 const serialMod = await import('../src/services/serialTransport');
@@ -306,5 +306,48 @@ describe('讀取掌機開機訊息（診斷工具）', () => {
     expect(res.text).toContain('PASSPORT_SAFE_MODE');
     expect(res.bytes).toBeGreaterThan(0);
     expect(port.closed).toBe(true);
+  });
+});
+
+describe('量測執行速度：整理 ===PASSPORT_PERF=== 行', () => {
+  const line = (fps: string, logic: number, draw: number, spi: number, extra = '') =>
+    `===PASSPORT_PERF=== fps=${fps} target=20 frame_ms=${logic + draw + spi} max_ms=90 logic_ms=${logic} draw_ms=${draw} spi_ms=${spi} spi_kb=90 bands=6.0 io=0 gc=1 late=3 rle=0 bmp_kb=9 free=51234${extra}`;
+
+  it('解析每一行、略過被截斷的最後一行，略過第一筆（含開機載入）後取平均', () => {
+    const text = ['MPY: soft reboot', line('9.0', 80, 10, 10), line('12.0', 50, 12, 20), line('12.4', 48, 10, 22), '===PASSPORT_PERF=== fps=12.0 target=20 frame'].join('\r\n');
+    const s = parsePerfLines(text);
+    expect(s.length).toBe(3);
+    expect(s[1]).toMatchObject({ fps: 12, target: 20, logicMs: 50, drawMs: 12, spiMs: 20, bands: 6, free: 51234 });
+    const sum = summarizePerf(s)!;
+    expect(sum.samples).toBe(2);
+    expect(sum.fps).toBe(12.2);
+    expect(sum.bottleneck).toBe('logic');
+    expect(sum.lowMemory).toBe(false);
+  });
+
+  it('接近目標幀率判為順暢；慢在傳輸時指出 spi；記憶體偏低會標記', () => {
+    expect(summarizePerf(parsePerfLines([line('19.5', 5, 10, 20), line('19.6', 5, 10, 20), line('19.4', 5, 10, 20)].join('\n')))!.bottleneck).toBe('smooth');
+    const slow = summarizePerf(parsePerfLines([line('11', 5, 10, 60), line('11', 5, 10, 60), line('11', 5, 10, 60).replace('free=51234', 'free=9000')].join('\n')))!;
+    expect(slow.bottleneck).toBe('spi');
+    expect(slow.lowMemory).toBe(true);
+    expect(summarizePerf([])).toBeNull();
+  });
+});
+
+describe('量測執行速度：標題畫面與探測', () => {
+  const mk = (fps: string, bands: string) =>
+    `===PASSPORT_PERF=== fps=${fps} target=20 frame_ms=60 max_ms=90 logic_ms=10 draw_ms=15 spi_ms=35 spi_kb=120 bands=${bands} io=0 gc=1 late=8 rle=0 bmp_kb=9 free=51234`;
+
+  it('前面停在靜止標題畫面（bands=0、20 fps）不會把卡頓的遊玩畫面平均成順暢', () => {
+    const lines = [...Array.from({ length: 8 }, () => mk('20.0', '0.0')), ...Array.from({ length: 4 }, () => mk('9.0', '8.5'))];
+    const sum = summarizePerf(parsePerfLines(lines.join('\n')))!;
+    expect(sum.bottleneck).not.toBe('smooth');
+    expect(sum.bottleneck).toBe('spi');
+    expect(sum.fps).toBe(9);
+    expect(sum.samples).toBe(4);
+  });
+
+  it('作品執行中印出的 PERF 行仍被判定為本平台 MicroPython（快速同步不受影響）', () => {
+    expect(classifyProbeResponse(`${mk('18.0', '6.0')}\r\n`)).toBe('micropython');
   });
 });

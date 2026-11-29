@@ -55,6 +55,41 @@ print("JSON:" + json.dumps({"first": first, "total": tot, "maxWrite": max(ws), "
     expect(r.total).toBeLessThanOrEqual(33100);
   });
 
+  it('音效不阻塞主迴圈：sfx 當下只預存約 100 ms（每次 write ≤ 1024），其餘由幫浦補完，總長度與舊版阻塞寫入相同', () => {
+    const r = runPyJson<{ now: number; maxWrite: number; total: number; expect: number; restSleep: boolean; micInit: boolean; busyAfter: boolean }>(
+      mp,
+      out,
+      `
+a.sfx("gameover")
+now = sum(e[1] for e in machine.LOG if e[0] == "w")
+t0 = time.ticks_ms()
+a.play_melody(((0, 120), (440, 60)))
+slept = [time.ticks_diff(time.ticks_ms(), t0)]
+t = time.ticks_ms()
+for k in range(1, 200):
+    a._pump(time.ticks_add(t, k * 10))
+ws = [e[1] for e in machine.LOG if e[0] == "w"]
+# 舊版：每個音 = 時長×32 bytes（至少 64 取樣）＋ 256 bytes 靜音；休止符改成等長靜音
+exp = (110 + 110 + 200) * 32 + 3 * 256 + 120 * 32 + 60 * 32 + 256
+# 音效播放中呼叫 mic.level()：不切換 I2S 成錄音（音效不被截斷）
+a._mark_empty()
+n_log = len(machine.LOG)
+a.sfx("click")
+passport.mic.level()
+mic_init = any(e[0] == "init" and e[1] == machine.I2S.RX for e in machine.LOG[n_log:])
+busy = a._sfx_busy()
+print("JSON:" + json.dumps({"now": now, "maxWrite": max(ws), "total": sum(ws), "expect": exp, "restSleep": slept[0] >= 100, "micInit": mic_init, "busyAfter": busy}))
+`
+    );
+    expect(r.now).toBeGreaterThan(2000);
+    expect(r.now).toBeLessThanOrEqual(100 * 32);
+    expect(r.maxWrite).toBeLessThanOrEqual(1024);
+    expect(r.total).toBe(r.expect);
+    expect(r.restSleep).toBe(false);
+    expect(r.micInit).toBe(false);
+    expect(r.busyAfter).toBe(true);
+  });
+
   it('每個音完整持續（85% 發聲 + 15% 斷音），不再是 36ms 滴答聲', () => {
     const r = runPyJson<{ segs: Array<[boolean, number]> }>(
       mp,

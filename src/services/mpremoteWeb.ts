@@ -722,6 +722,137 @@ export async function syncViaRawRepl(
 // 給大人用的診斷工具：讀取掌機開機訊息
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// 實機效能統計：SDK 的 passport.start 每 2 秒印一行
+// ===PASSPORT_PERF=== fps=18.5 target=20 frame_ms=42 max_ms=80 logic_ms=8 draw_ms=12 spi_ms=20 spi_kb=90 bands=6.0 io=0 gc=1 late=3 rle=0 bmp_kb=9 free=51234
+// ---------------------------------------------------------------------------
+
+export interface PerfSample {
+  fps: number;
+  target: number;
+  frameMs: number;
+  maxMs: number;
+  logicMs: number;
+  drawMs: number;
+  spiMs: number;
+  spiKb: number;
+  bands: number;
+  io: number;
+  gc: number;
+  late: number;
+  rle: number;
+  bmpKb: number;
+  free: number;
+}
+
+const PERF_KEYS: Record<string, keyof PerfSample> = {
+  fps: 'fps',
+  target: 'target',
+  frame_ms: 'frameMs',
+  max_ms: 'maxMs',
+  logic_ms: 'logicMs',
+  draw_ms: 'drawMs',
+  spi_ms: 'spiMs',
+  spi_kb: 'spiKb',
+  bands: 'bands',
+  io: 'io',
+  gc: 'gc',
+  late: 'late',
+  rle: 'rle',
+  bmp_kb: 'bmpKb',
+  free: 'free',
+};
+
+/** 從序列輸出中找出所有 ===PASSPORT_PERF=== 行（缺欄位的以 0 補） */
+export function parsePerfLines(text: string): PerfSample[] {
+  const out: PerfSample[] = [];
+  for (const line of text.split(/\r?\n/)) {
+    const at = line.indexOf('===PASSPORT_PERF===');
+    // free= 是最後一欄：沒有它代表這行在錄製結束時被截斷
+    if (at < 0 || !/\bfree=\d+/.test(line)) continue;
+    const s: PerfSample = { fps: 0, target: 0, frameMs: 0, maxMs: 0, logicMs: 0, drawMs: 0, spiMs: 0, spiKb: 0, bands: 0, io: 0, gc: 0, late: 0, rle: 0, bmpKb: 0, free: 0 };
+    let any = false;
+    for (const m of line.slice(at).matchAll(/([a-z_]+)=(-?\d+(?:\.\d+)?)/g)) {
+      const k = PERF_KEYS[m[1]];
+      if (k) {
+        s[k] = Number(m[2]);
+        any = true;
+      }
+    }
+    if (any && s.fps >= 0) out.push(s);
+  }
+  return out;
+}
+
+/** 主要瓶頸：smooth = 已接近目標幀率；logic = 作品自己的程式；draw = SDK 畫圖；spi = 傳到螢幕；io = 一直讀檔 */
+export type PerfBottleneck = 'smooth' | 'logic' | 'draw' | 'spi' | 'io';
+
+export interface PerfSummary {
+  samples: number;
+  fps: number;
+  /** 最慢的那 2 秒的幀率 */
+  worstFps: number;
+  target: number;
+  frameMs: number;
+  maxMs: number;
+  logicMs: number;
+  drawMs: number;
+  spiMs: number;
+  io: number;
+  late: number;
+  /** 貼圖快取放不下、退回慢速畫法的次數（每 2 秒） */
+  rle: number;
+  minFree: number;
+  bottleneck: PerfBottleneck;
+  /** 剩餘記憶體偏低（< 20 KB） */
+  lowMemory: boolean;
+}
+
+/**
+ * 整理成給家長看的摘要。第一筆包含開機載入，樣本夠多時略過；
+ * 重開機後多半先停在靜止的標題畫面（差異更新 → 幾乎不花時間），所以只用「畫面有在變」(bands > 0) 的樣本判斷，
+ * 免得把卡頓的遊玩畫面平均成「很順暢」。
+ */
+export function summarizePerf(samples: PerfSample[]): PerfSummary | null {
+  if (!samples.length) return null;
+  const all = samples.length > 2 ? samples.slice(1) : samples;
+  const active = all.filter((s) => s.bands > 0);
+  const use = active.length ? active : all;
+  const avg = (k: keyof PerfSample) => use.reduce((a, s) => a + s[k], 0) / use.length;
+  const r1 = (v: number) => Math.round(v * 10) / 10;
+  const target = use[use.length - 1].target || 20;
+  const fps = r1(avg('fps'));
+  const logicMs = Math.round(avg('logicMs'));
+  const drawMs = Math.round(avg('drawMs'));
+  const spiMs = Math.round(avg('spiMs'));
+  const io = r1(avg('io'));
+  const worstFps = Math.min(...use.map((s) => s.fps));
+  let bottleneck: PerfBottleneck = 'smooth';
+  if (fps < target * 0.85 || worstFps < target * 0.6) {
+    if (io >= 5) bottleneck = 'io';
+    else if (logicMs >= drawMs && logicMs >= spiMs) bottleneck = 'logic';
+    else bottleneck = drawMs >= spiMs ? 'draw' : 'spi';
+  }
+  const minFree = Math.min(...use.map((s) => s.free));
+  return {
+    samples: use.length,
+    fps,
+    worstFps,
+    target,
+    frameMs: Math.round(avg('frameMs')),
+    maxMs: Math.max(...use.map((s) => s.maxMs)),
+    logicMs,
+    drawMs,
+    spiMs,
+    io,
+    late: Math.round(avg('late')),
+    rle: Math.round(avg('rle')),
+    minFree,
+    bottleneck,
+    lowMemory: minFree > 0 && minFree < 20000,
+  };
+}
+
 export interface BootLogResult {
   text: string;
   bytes: number;
