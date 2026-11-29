@@ -12,6 +12,8 @@
     "test:watch": "vitest"
   },
   "dependencies": {
+    "@fontsource-variable/fredoka": "^5.3.0",
+    "@fontsource-variable/noto-sans-tc": "^5.3.1",
     "@micropython/micropython-webassembly-pyscript": "^1.29.0-6",
     "esptool-js": "^0.7.1",
     "html5-qrcode": "^2.3.8",

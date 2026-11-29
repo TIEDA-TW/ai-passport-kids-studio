@@ -38,7 +38,21 @@ export interface GameSpecDraft {
   specialFx: string;
 }
 
-// 自彈音符背景音樂軌道（16 拍頻率 Hz 陣列，null 代表休止符）
+// ===== 音樂／錄音（音訊工程師負責區塊）=====
+
+// 音樂工坊段落代號：最多 A/B/C/D 四段，每段 16 格
+export type BgmSectionId = 'A' | 'B' | 'C' | 'D';
+
+// 一段 16 格旋律：steps[i] 為頻率 Hz（null = 休止）；ties[i] = true 代表第 i 格延續前一格的音（長音）
+export interface BgmSection {
+  id: BgmSectionId;
+  steps: Array<number | null>;
+  ties?: boolean[];
+}
+
+// 自彈音符背景音樂軌道
+// v1（舊資料）：只有 steps（16 格）；v2：sections + order（播放順序，例如 A A B C）
+// 為了向下相容，v2 仍會把第一段寫回 steps，舊版程式讀到也能播放
 export interface CustomBgmTrack {
   id: string;
   name: string;
@@ -46,6 +60,40 @@ export interface CustomBgmTrack {
   steps: Array<number | null>;
   selected: boolean;
   createdAt: number;
+  sections?: BgmSection[];
+  order?: BgmSectionId[];
+  /** 若由內建旋律庫套用而來，記錄來源旋律 id */
+  libraryId?: string;
+}
+
+// 每個作品的背景音樂選擇（跟著作品存，而不是全域）
+// - undefined（未設定）：平台不介入，LLM 自己寫的 bgm_start 照常播放（舊作品相容）
+// - off：使用者明確取消音樂，連舊程式寫死的 BGM_NOTES 也會被靜音
+// - track：平台決定性注入這首音樂並自動播放（LLM 的 bgm_start 會改播這首）
+export type ProjectBgmChoice = { kind: 'off' } | { kind: 'track'; track: CustomBgmTrack };
+
+// 錄音播放時機標籤：得分／遊戲開始／遊戲結束／自訂
+export type RecordingTag = 'score' | 'start' | 'gameover' | 'custom';
+
+// 學生錄製的遊戲音效（16 kHz、16-bit 有號小端、單聲道 PCM）
+export interface ProjectRecording {
+  id: string;
+  projectId: string;
+  /** 1~6，對應裝置檔名 /snd_<slot>.raw 與 SDK id "snd_<slot>" */
+  slot: number;
+  name: string;
+  tag: RecordingTag;
+  pcm: Uint8Array;
+  sampleRate: number;
+  durationMs: number;
+  effect?: string;
+  createdAt: number;
+}
+
+export interface ProjectMediaSettings {
+  projectId: string;
+  bgm?: ProjectBgmChoice;
+  updatedAt: number;
 }
 
 export interface AgentProgressEvent {
@@ -75,6 +123,33 @@ export interface LlmConfig {
   model: string;
   baseUrl?: string;
   dailyLimit: number;
+  /** 家長／老師的素材來源開關（未設定時視為 builtin-first） */
+  assetSourcePolicy?: AssetSourcePolicy;
+}
+
+// 素材來源政策：優先用內建素材（預設）／只用內建素材與組合器／讓 AI 自由畫
+export type AssetSourcePolicy = 'builtin-first' | 'builtin-only' | 'ai-free';
+
+// 單一素材的來源：library 內建庫、composer 角色組合器、ai-drawn AI 手繪 SVG、
+// fallback AI 手繪不合格或被政策禁止而改用的內建替代品、kid-drawing 小朋友自己的畫
+export type AssetOrigin = 'library' | 'composer' | 'ai-drawn' | 'fallback' | 'kid-drawing';
+
+export interface AssetUsageItem {
+  /** 程式裡使用的 ID 或 svg_assets 鍵名 */
+  key: string;
+  origin: AssetOrigin;
+  /** 顯示給孩子看的中文名稱（庫內素材才有） */
+  name?: string;
+  /** 補充說明，例如「AI 畫的圖沒有描邊，已換成內建的大象」 */
+  note?: string;
+}
+
+// 「這個作品用了哪些素材」報告：可隨時用 buildAssetUsageReport(code, svgAssets) 重新計算
+export interface AssetUsageReport {
+  items: AssetUsageItem[];
+  counts: Record<AssetOrigin, number>;
+  /** 一句給孩子看的摘要 */
+  summary: string;
 }
 
 export interface ParentSettings {
@@ -92,12 +167,31 @@ export interface LlmGenerationResult {
   };
   code: string;
   svgAssets?: Record<string, string>;
+  /** 本次生成用了哪些庫內素材／組合器角色／AI 手繪（素材透明化） */
+  assetUsage?: AssetUsageReport;
+  /**
+   * 管線驗證結果（選用，舊呼叫端可忽略）：
+   * true = 通過靜態檢查且在離屏模擬器實際試跑零錯誤；false = 未驗證或已知仍有問題（例如額度用完、取消、修復失敗）。
+   * undefined = 舊版路徑未回報。
+   */
+  verified?: boolean;
+  /** 給家長／介面顯示的提醒（例如「額度不足，已採用尚未驗證的草稿」） */
+  warnings?: string[];
+  /** 選用：使用者取消時管線改回傳已有草稿，會標記 cancelled=true */
+  cancelled?: boolean;
 }
+
+/** 遊戲內顯示文字的語言（app_name、kid_summary、controls_guide 與畫面文字） */
+export type OutputLocale = 'zh-Hant' | 'zh-Hans' | 'en' | 'ja';
 
 export interface LintIssue {
   line: number;
   severity: 'error' | 'warning';
   message: string;
+  /** 選用：規則代號（供本地自動修復器辨識，例如 missing-global、range-float） */
+  rule?: string;
+  /** 選用：規則附帶資料（例如變數名稱、函式定義行號） */
+  data?: Record<string, string | number>;
 }
 
 export interface LintResult {

@@ -8,6 +8,12 @@ import {
 } from './bitmapCompiler';
 import { buildFat12Image } from './fat12Builder';
 import { buildStandalonePy, compileMultiSizeFontSubset, generateFontCachePy } from './fontCompiler';
+import {
+  EMPTY_MEDIA_BUNDLE,
+  buildDeviceMediaFiles,
+  buildStandaloneMediaPreamble,
+  type PlatformMediaBundle,
+} from './mediaInjector';
 
 // 瀏覽器端 .bin 固件拼裝與檔案匯出引擎（零伺服器運算，含多尺寸字型與子集化全彩貼圖）
 
@@ -44,8 +50,9 @@ export async function loadBaseFirmware(customBuffer?: ArrayBuffer): Promise<Uint
 
 export function getVfsSourceFiles(
   mainPy: string,
-  compiledBitmaps?: Record<string, CompiledBitmap>
-): Array<{ name: string; content: string }> {
+  compiledBitmaps?: Record<string, CompiledBitmap>,
+  media?: PlatformMediaBundle
+): Array<{ name: string; content: string | Uint8Array }> {
   const cleanMain = mainPy.replace(/\r\n/g, '\n');
   const cleanBoot = bootPyRaw.replace(/\r\n/g, '\n');
   const cleanPassport = passportSdkPyRaw.replace(/\r\n/g, '\n');
@@ -53,7 +60,7 @@ export function getVfsSourceFiles(
   // 同時掃描使用者程式與底座救援介面，確保安全模式與熱點頁中文字與多尺寸字型皆不會缺字
   const glyphs = compileMultiSizeFontSubset(`${cleanMain}\n${cleanBoot}\n${cleanPortal}`);
   const fontCachePy = generateFontCachePy(glyphs);
-  const files = [
+  const files: Array<{ name: string; content: string | Uint8Array }> = [
     { name: 'boot.py', content: cleanBoot },
     { name: 'passport.py', content: cleanPassport },
     { name: 'passport_sdk.py', content: '# 相容別名模組：統一轉發至 passport.py\nfrom passport import *\n' },
@@ -64,13 +71,16 @@ export function getVfsSourceFiles(
   if (compiledBitmaps && Object.keys(compiledBitmaps).length > 0) {
     files.push({ name: 'asset_cache.py', content: generateAssetCachePy(compiledBitmaps) });
   }
+  // 音訊：平台媒體設定（永遠寫入，覆蓋裝置上舊作品留下的設定）+ 錄音 /snd_<n>.raw（16 kHz s16le）
+  files.push(...buildDeviceMediaFiles(cleanMain, media ?? EMPTY_MEDIA_BUNDLE));
   return files;
 }
 
 export function buildMergedFirmwareFromBase(
   baseBin: Uint8Array,
   mainPy: string,
-  compiledBitmaps?: Record<string, CompiledBitmap>
+  compiledBitmaps?: Record<string, CompiledBitmap>,
+  media?: PlatformMediaBundle
 ): {
   mergedBin: Uint8Array;
   vfsTrimmedBin: Uint8Array;
@@ -79,7 +89,7 @@ export function buildMergedFirmwareFromBase(
   if (baseBin.length > VFS_OFFSET) {
     throw new Error(`底座韌體超過 VFS 偏移上限 (${baseBin.length} > ${VFS_OFFSET})`);
   }
-  const files = getVfsSourceFiles(mainPy, compiledBitmaps);
+  const files = getVfsSourceFiles(mainPy, compiledBitmaps, media);
   const { trimmedImage } = buildFat12Image(files);
 
   const totalLength = VFS_OFFSET + trimmedImage.length;
@@ -101,7 +111,8 @@ export function buildMergedFirmwareFromBase(
 export async function packageAppBin(
   appName: string,
   mainPy: string,
-  customSvgAssets?: Record<string, string>
+  customSvgAssets?: Record<string, string>,
+  media?: PlatformMediaBundle
 ): Promise<{
   fileName: string;
   mergedBin: Uint8Array;
@@ -112,7 +123,7 @@ export async function packageAppBin(
     loadBaseFirmware(),
     compileBitmapsForApp(mainPy, customSvgAssets),
   ]);
-  const built = buildMergedFirmwareFromBase(base, mainPy, compiledBitmaps);
+  const built = buildMergedFirmwareFromBase(base, mainPy, compiledBitmaps, media);
   return {
     fileName: `${sanitizeFileName(appName)}.bin`,
     ...built,
@@ -122,31 +133,40 @@ export async function packageAppBin(
 export function packageStandalonePy(
   appName: string,
   mainPy: string,
-  compiledBitmaps?: Record<string, CompiledBitmap>
+  compiledBitmaps?: Record<string, CompiledBitmap>,
+  media?: PlatformMediaBundle
 ): {
   fileName: string;
   content: string;
+  /** 音訊降級提示（例如錄音無法夾帶進單檔 .py） */
+  warnings: string[];
 } {
   const glyphs = compileMultiSizeFontSubset(mainPy);
   const bitmapsHex = compiledBitmaps
     ? Object.fromEntries(Object.values(compiledBitmaps).map((b) => [b.id, b.hex]))
     : undefined;
+  // 平台媒體前置區塊放在字型表之後、使用者程式之前（單檔匯出的行號本來就因字型表而位移）
+  const { preamble, warnings } = buildStandaloneMediaPreamble(mainPy, media ?? EMPTY_MEDIA_BUNDLE);
   return {
     fileName: `${sanitizeFileName(appName)}.py`,
-    content: buildStandalonePy(mainPy, glyphs, bitmapsHex),
+    content: buildStandalonePy(`${preamble}
+${mainPy}`, glyphs, bitmapsHex),
+    warnings,
   };
 }
 
 export async function packageStandalonePyWithAssets(
   appName: string,
   mainPy: string,
-  customSvgAssets?: Record<string, string>
+  customSvgAssets?: Record<string, string>,
+  media?: PlatformMediaBundle
 ): Promise<{
   fileName: string;
   content: string;
+  warnings: string[];
 }> {
   const compiledBitmaps = await compileBitmapsForApp(mainPy, customSvgAssets);
-  return packageStandalonePy(appName, mainPy, compiledBitmaps);
+  return packageStandalonePy(appName, mainPy, compiledBitmaps, media);
 }
 
 export function triggerBrowserDownload(data: Uint8Array | string, fileName: string, mime = 'application/octet-stream'): void {

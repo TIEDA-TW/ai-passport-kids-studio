@@ -12,7 +12,6 @@ import {
   Square,
   Trash2,
   Upload,
-  X,
 } from 'lucide-react';
 import { triggerHaptic } from '../hooks/usePwaInstall';
 import { generateArucoSheetDataUrl, printArucoSheet } from '../services/arucoSheetGenerator';
@@ -29,6 +28,14 @@ import type {
   LlmConfig,
   ScannedDrawingAsset,
 } from '../types/app';
+import { Sheet } from '../ui-next/ds/Dialog';
+import { SelectInput, inputClass } from '../ui-next/ds/Field';
+import { GameButton, IconButton } from '../ui-next/ds/GameButton';
+import { NoticeBox } from '../ui-next/ds/Surface';
+import { t, useLocale } from '../ui-next/i18n/locale';
+import { localizeDefaultName, localizeDrawingError, localizeSlotHint } from '../ui-next/i18n/serviceMessages';
+import type { StringKey } from '../ui-next/i18n/strings';
+import { cx } from '../ui-next/tokens';
 
 interface MagicDrawingModalProps {
   isOpen: boolean;
@@ -88,15 +95,18 @@ function isDuplicateOfSavedSvg(candidateSvg: string, savedMasks: Set<number>[]):
   return false;
 }
 
-const ROLE_OPTIONS: Array<{ value: DrawingRoleCategory; label: string; emoji: string }> = [
-  { value: 'hero', label: '主角', emoji: '🦸' },
-  { value: 'enemy', label: '怪物／魔王', emoji: '👾' },
-  { value: 'item', label: '道具／寶物', emoji: '💎' },
-  { value: 'effect', label: '特效', emoji: '✨' },
-  { value: 'background', label: '背景物件', emoji: '🌈' },
+// 角色類別：名稱沿用 ui-next 的 role.* 字串
+const ROLE_OPTIONS: Array<{ value: DrawingRoleCategory; key: StringKey; emoji: string }> = [
+  { value: 'hero', key: 'role.hero', emoji: '🦸' },
+  { value: 'enemy', key: 'role.enemy', emoji: '👾' },
+  { value: 'item', key: 'role.item', emoji: '💎' },
+  { value: 'effect', key: 'role.effect', emoji: '✨' },
+  { value: 'background', key: 'role.background', emoji: '🌈' },
 ];
 
-// 魔法紙上畫作掃描抽屜：提供單格／四格 A4 ArUco 畫紙下載、相機／相簿透視去背與雙模式角色匯入
+const TAB_ICONS = { sheet: Printer, scan: Camera, gallery: Backpack } as const;
+
+// 魔法紙上畫作掃描：三步驟（下載畫紙 → 拍照掃描 → 畫作袋）；單格／四格 A4 ArUco 畫紙、相機／相簿透視去背與雙模式匯入
 export const MagicDrawingModal: React.FC<MagicDrawingModalProps> = ({
   isOpen,
   onClose,
@@ -104,6 +114,7 @@ export const MagicDrawingModal: React.FC<MagicDrawingModalProps> = ({
   savedDrawings,
   onSaveDrawings,
 }) => {
+  const [locale] = useLocale();
   const [activeTab, setActiveTab] = React.useState<DrawingModalTab>('scan');
   const [sheetLayout, setSheetLayout] = React.useState<ArucoSheetLayout>('quad');
   const [sheetPreviewUrl, setSheetPreviewUrl] = React.useState('');
@@ -171,7 +182,7 @@ export const MagicDrawingModal: React.FC<MagicDrawingModalProps> = ({
               slotIndex: slot.slotIndex,
               include: !slot.isEmpty && !isDup,
               assetKey: old?.assetKey || slot.defaultAssetKey,
-              name: old?.name || slot.defaultName,
+              name: old?.name || localizeDefaultName(slot.defaultName),
               category: old?.category || slot.defaultCategory,
               description: old?.description || '',
               useMode: supportsVision ? (old?.useMode || 'ai-imitate') : 'trace',
@@ -185,21 +196,21 @@ export const MagicDrawingModal: React.FC<MagicDrawingModalProps> = ({
           })
         );
       } catch (err) {
-        setScanError((err as Error).message || '畫作影像解析失敗，請重試');
+        setScanError(localizeDrawingError((err as Error).message, locale));
       } finally {
         setIsProcessing(false);
       }
     },
-    [supportsVision, savedDrawings]
+    [supportsVision, savedDrawings, locale]
   );
 
   // 調整去背靈敏度滑桿時即時重算目前影像
   React.useEffect(() => {
     if (!lastImageData) return;
-    const t = setTimeout(() => {
+    const timer = setTimeout(() => {
       void applyProcessedImage(lastImageData, threshold);
     }, 120);
-    return () => clearTimeout(t);
+    return () => clearTimeout(timer);
   }, [threshold, lastImageData, applyProcessedImage]);
 
   const handleFilePicked = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -212,14 +223,14 @@ export const MagicDrawingModal: React.FC<MagicDrawingModalProps> = ({
       setLastImageData(imgData);
       await applyProcessedImage(imgData, threshold);
     } catch (err) {
-      setScanError((err as Error).message);
+      setScanError(localizeDrawingError((err as Error).message, locale));
     }
   };
 
   const handleStartCamera = async () => {
     setScanError('');
     if (!navigator.mediaDevices?.getUserMedia) {
-      setScanError('此裝置或瀏覽器不支援即時相機預覽，請改用「選擇照片／拍照上傳」按鈕');
+      setScanError(t('draw.errNoCam'));
       return;
     }
     try {
@@ -235,7 +246,7 @@ export const MagicDrawingModal: React.FC<MagicDrawingModalProps> = ({
         }
       });
     } catch {
-      setScanError('無法開啟相機權限，請改用「選擇照片／拍照上傳」挑選圖片');
+      setScanError(t('draw.errCamDenied'));
     }
   };
 
@@ -268,7 +279,7 @@ export const MagicDrawingModal: React.FC<MagicDrawingModalProps> = ({
   const handleConfirmImport = () => {
     const selectedSlots = slotDrafts.filter((s) => s.include && !s.isEmpty);
     if (selectedSlots.length === 0) {
-      setScanError('請至少勾選 1 個有畫作的格子再匯入喔！');
+      setScanError(t('draw.errPick'));
       return;
     }
 
@@ -288,7 +299,7 @@ export const MagicDrawingModal: React.FC<MagicDrawingModalProps> = ({
       return {
         id: `draw_${now}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
         assetKey: uniqueKey,
-        name: slot.name.trim() || `手繪角色 ${idx + 1}`,
+        name: slot.name.trim() || t('draw.defNameN', { n: idx + 1 }),
         category: slot.category,
         description: slot.description.trim(),
         useMode: slot.useMode,
@@ -306,550 +317,434 @@ export const MagicDrawingModal: React.FC<MagicDrawingModalProps> = ({
 
   if (!isOpen) return null;
 
-  return (
-    <div
-      className="fixed inset-0 z-50 flex items-end justify-center bg-slate-950/60 backdrop-blur-xs sm:items-center sm:p-4"
-      onClick={onClose}
+  const patchSlot = (slotIndex: number, patch: Partial<EditableSlotDraft>) =>
+    setSlotDrafts((prev) => prev.map((p) => (p.slotIndex === slotIndex ? { ...p, ...patch } : p)));
+  const includedCount = slotDrafts.filter((s) => s.include && !s.isEmpty).length;
+  const tabs: Array<{ id: DrawingModalTab; n: number; label: string; testId: string }> = [
+    { id: 'sheet', n: 1, label: t('draw.tab1'), testId: 'drawing-tab-sheet' },
+    { id: 'scan', n: 2, label: t('draw.tab2'), testId: 'drawing-tab-scan' },
+    { id: 'gallery', n: 3, label: t('draw.tab3', { n: savedDrawings.length }), testId: 'drawing-tab-gallery' },
+  ];
+
+  const layoutCard = (value: ArucoSheetLayout, testId: string, icon: React.ReactNode, title: string, desc: string) => (
+    <button
+      type="button"
+      data-testid={testId}
+      aria-pressed={sheetLayout === value}
+      onClick={() => setSheetLayout(value)}
+      className={cx(
+        'nx-flat flex min-h-20 items-start gap-3 rounded-2xl border-2 p-3 text-left',
+        sheetLayout === value ? 'border-nx-purple bg-nx-tint' : 'border-nx-edge bg-white'
+      )}
     >
-      <div
-        className="animate-sheet-up pb-safe flex max-h-[92dvh] w-full max-w-3xl flex-col overflow-hidden rounded-t-3xl bg-white shadow-2xl sm:rounded-3xl"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="flex justify-center pt-2.5 sm:hidden">
-          <div className="h-1.5 w-10 rounded-full bg-slate-300" />
+      <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-[14px] bg-nx-violet text-nx-purple">{icon}</span>
+      <span>
+        <span className="block text-base font-black text-nx-ink">{title}</span>
+        <span className="block text-sm font-bold leading-snug text-nx-muted">{desc}</span>
+      </span>
+    </button>
+  );
+
+  return (
+    <div className="nx-root" style={{ display: 'contents' }}>
+      <Sheet open={isOpen} title={t('draw.title')} onClose={onClose} wide>
+        {/* 三步驟切換 */}
+        <div role="tablist" aria-label={t('draw.tabsLabel')} className="grid shrink-0 grid-cols-3 gap-1 rounded-3xl bg-nx-panel p-1.5">
+          {tabs.map((tab) => {
+            const Icon = TAB_ICONS[tab.id];
+            const on = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={on}
+                data-testid={tab.testId}
+                onClick={() => setActiveTab(tab.id)}
+                className={cx(
+                  'nx-flat flex min-h-14 flex-col items-center justify-center gap-0.5 rounded-[20px] px-1 py-1 text-[15px] font-black leading-tight sm:flex-row sm:gap-2',
+                  on ? 'bg-nx-purple text-white shadow-nx-soft' : 'bg-transparent text-nx-ink'
+                )}
+              >
+                <Icon size={20} strokeWidth={2.5} aria-hidden="true" />
+                <span className="text-center">
+                  {tab.n}. {tab.label}
+                </span>
+              </button>
+            );
+          })}
         </div>
 
-        {/* 標題列 */}
-        <div className="flex items-center justify-between border-b border-slate-100 px-5 py-3.5">
-          <div>
-            <h2 className="flex items-center gap-2 text-base font-black text-slate-900 sm:text-lg">
-              <span>🖍️ 魔法紙上畫作掃描</span>
-              <span className="rounded-full bg-indigo-50 px-2 py-0.5 text-[11px] font-extrabold text-indigo-700">
-                {supportsVision ? `👁️ ${llmConfig.model} 支援 AI 臨摹` : '🖍️ 純文字模型：真跡直匯就緒'}
-              </span>
-            </h2>
-            <p className="mt-0.5 text-[11px] text-slate-500">
-              在紙上用彩色筆畫出主角與怪物，拍下來立刻變成掌機遊戲素材！
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="flex h-10 w-10 items-center justify-center rounded-2xl bg-slate-100 text-slate-600 hover:bg-slate-200"
-          >
-            <X className="h-5 w-5" />
-          </button>
-        </div>
-
-        {/* 3 分段切換 */}
-        <div className="shrink-0 border-b border-slate-100 bg-slate-50/80 px-5 py-2.5">
-          <div className="grid grid-cols-3 gap-1.5 rounded-2xl bg-slate-200/70 p-1">
-            <button
-              type="button"
-              data-testid="drawing-tab-sheet"
-              onClick={() => setActiveTab('sheet')}
-              className={`flex h-9 items-center justify-center gap-1.5 rounded-xl text-xs font-black transition ${
-                activeTab === 'sheet' ? 'bg-white text-indigo-700 shadow-xs' : 'text-slate-600'
-              }`}
-            >
-              <Printer className="h-3.5 w-3.5" />
-              <span>1. 下載 A4 畫紙</span>
-            </button>
-            <button
-              type="button"
-              data-testid="drawing-tab-scan"
-              onClick={() => setActiveTab('scan')}
-              className={`flex h-9 items-center justify-center gap-1.5 rounded-xl text-xs font-black transition ${
-                activeTab === 'scan' ? 'bg-white text-indigo-700 shadow-xs' : 'text-slate-600'
-              }`}
-            >
-              <Camera className="h-3.5 w-3.5" />
-              <span>2. 掃描／匯入畫作</span>
-            </button>
-            <button
-              type="button"
-              data-testid="drawing-tab-gallery"
-              onClick={() => setActiveTab('gallery')}
-              className={`flex h-9 items-center justify-center gap-1.5 rounded-xl text-xs font-black transition ${
-                activeTab === 'gallery' ? 'bg-white text-indigo-700 shadow-xs' : 'text-slate-600'
-              }`}
-            >
-              <Backpack className="h-3.5 w-3.5" />
-              <span>3. 素材袋 ({savedDrawings.length})</span>
-            </button>
-          </div>
-        </div>
-
-        {/* 內容區 */}
-        <div className="app-scroll flex-1 space-y-4 p-5">
-          {activeTab === 'sheet' && (
-            <div className="space-y-4">
-              <div className="grid grid-cols-2 gap-2.5">
-                <button
-                  type="button"
-                  data-testid="sheet-layout-single"
-                  onClick={() => setSheetLayout('single')}
-                  className={`flex items-center gap-2.5 rounded-2xl border p-3 text-left transition ${
-                    sheetLayout === 'single'
-                      ? 'border-indigo-500 bg-indigo-50 ring-2 ring-indigo-200'
-                      : 'border-slate-200 bg-white hover:border-indigo-200'
-                  }`}
-                >
-                  <Square className="h-5 w-5 shrink-0 text-indigo-600" />
-                  <div>
-                    <div className="text-xs font-black text-slate-900">單格大畫紙 (ArUco 0~3)</div>
-                    <div className="text-[11px] text-slate-500">整張超大畫框，適合畫精細主角或大魔王</div>
-                  </div>
-                </button>
-                <button
-                  type="button"
-                  data-testid="sheet-layout-quad"
-                  onClick={() => setSheetLayout('quad')}
-                  className={`flex items-center gap-2.5 rounded-2xl border p-3 text-left transition ${
-                    sheetLayout === 'quad'
-                      ? 'border-indigo-500 bg-indigo-50 ring-2 ring-indigo-200'
-                      : 'border-slate-200 bg-white hover:border-indigo-200'
-                  }`}
-                >
-                  <Grid2x2 className="h-5 w-5 shrink-0 text-pink-600" />
-                  <div>
-                    <div className="text-xs font-black text-slate-900">四格創作紙 (ArUco 4~7)</div>
-                    <div className="text-[11px] text-slate-500">一張紙一次畫完主角＋怪物＋道具＋特效</div>
-                  </div>
-                </button>
-              </div>
-
-              <div className="flex flex-wrap items-center justify-center gap-2.5">
-                <button
-                  type="button"
-                  data-testid="download-aruco-sheet-btn"
-                  onClick={handleDownloadSheetPng}
-                  className="flex min-h-11 items-center gap-2 rounded-2xl bg-emerald-600 px-4 py-2 text-xs font-black text-white shadow-sm hover:bg-emerald-500"
-                >
-                  <Download className="h-4 w-4" />
-                  <span>下載高解析 A4 畫紙 PNG</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => printArucoSheet(sheetLayout)}
-                  className="flex min-h-11 items-center gap-2 rounded-2xl border border-indigo-200 bg-indigo-50 px-4 py-2 text-xs font-black text-indigo-700 hover:bg-indigo-100"
-                >
-                  <Printer className="h-4 w-4" />
-                  <span>直接列印 A4 畫紙</span>
-                </button>
-              </div>
-
-              {sheetPreviewUrl && (
-                <div className="flex justify-center rounded-2xl border border-slate-200 bg-slate-100 p-3">
-                  <img
-                    src={sheetPreviewUrl}
-                    alt="ArUco 魔法畫紙預覽"
-                    className="max-h-[420px] rounded-xl border border-slate-300 bg-white shadow-md"
-                  />
-                </div>
-              )}
+        {activeTab === 'sheet' && (
+          <div className="flex flex-col gap-3">
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+              {layoutCard('single', 'sheet-layout-single', <Square size={24} strokeWidth={2.5} aria-hidden="true" />, t('draw.layoutSingle'), t('draw.layoutSingleDesc'))}
+              {layoutCard('quad', 'sheet-layout-quad', <Grid2x2 size={24} strokeWidth={2.5} aria-hidden="true" />, t('draw.layoutQuad'), t('draw.layoutQuadDesc'))}
             </div>
-          )}
 
-          {activeTab === 'scan' && (
-            <div className="space-y-4">
-              {/* 上傳與相機控制列 */}
-              <div className="flex flex-wrap items-center gap-2.5">
-                <button
-                  type="button"
-                  onClick={() => void handleStartCamera()}
-                  className="flex min-h-11 items-center gap-2 rounded-2xl bg-indigo-600 px-4 py-2 text-xs font-black text-white shadow-sm hover:bg-indigo-500"
-                >
-                  <Camera className="h-4 w-4" />
-                  <span>開啟相機拍攝畫紙</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => fileInputRef.current?.click()}
-                  className="flex min-h-11 items-center gap-2 rounded-2xl border border-indigo-300 bg-indigo-50 px-4 py-2 text-xs font-black text-indigo-800 hover:bg-indigo-100"
-                >
-                  <Upload className="h-4 w-4" />
-                  <span>從相簿選照片／系統拍照</span>
-                </button>
-                <input
-                  ref={fileInputRef}
-                  data-testid="drawing-file-input"
-                  type="file"
-                  accept="image/*"
-                  onChange={(e) => void handleFilePicked(e)}
-                  className="hidden"
+            <div className="flex flex-wrap gap-2.5">
+              <GameButton
+                tone="purple"
+                size="md"
+                className="flex-1"
+                data-testid="download-aruco-sheet-btn"
+                onClick={handleDownloadSheetPng}
+              >
+                <Download size={22} strokeWidth={2.5} aria-hidden="true" />
+                {t('draw.dlPng')}
+              </GameButton>
+              <GameButton tone="white" size="md" className="flex-1" onClick={() => printArucoSheet(sheetLayout)}>
+                <Printer size={22} strokeWidth={2.5} className="text-nx-purple" aria-hidden="true" />
+                {t('draw.print')}
+              </GameButton>
+            </div>
+
+            {sheetPreviewUrl && (
+              <div className="flex justify-center rounded-2xl border-2 border-nx-edge bg-nx-tint p-3">
+                <img
+                  src={sheetPreviewUrl}
+                  alt={t('draw.previewAlt')}
+                  className="max-h-[420px] max-w-full rounded-xl border-2 border-nx-edge bg-white object-contain"
                 />
               </div>
+            )}
+          </div>
+        )}
 
-              {/* 即時相機取景器 */}
-              {cameraActive && (
-                <div className="space-y-2.5 rounded-2xl border-2 border-indigo-400 bg-slate-950 p-3 text-center">
-                  <video
-                    ref={videoRef}
-                    playsInline
-                    muted
-                    className="mx-auto max-h-72 rounded-xl bg-black"
-                  />
-                  <div className="flex justify-center gap-2">
-                    <button
-                      type="button"
-                      onClick={handleCapturePhoto}
-                      className="rounded-xl bg-emerald-500 px-5 py-2 text-xs font-black text-white shadow-md hover:bg-emerald-400"
-                    >
-                      📸 拍下並自動辨識畫框
-                    </button>
-                    <button
-                      type="button"
-                      onClick={stopCamera}
-                      className="rounded-xl bg-slate-700 px-4 py-2 text-xs font-bold text-white"
-                    >
-                      取消
-                    </button>
+        {activeTab === 'scan' && (
+          <div className="flex flex-col gap-3">
+            {/* 上傳與相機控制列（主要動作放最上面） */}
+            <div className="flex flex-wrap gap-2.5">
+              <GameButton tone="grad" size="md" className="flex-1" onClick={() => void handleStartCamera()}>
+                <Camera size={22} strokeWidth={2.5} aria-hidden="true" />
+                {t('draw.camera')}
+              </GameButton>
+              <GameButton tone="white" size="md" className="flex-1" onClick={() => fileInputRef.current?.click()}>
+                <Upload size={22} strokeWidth={2.5} className="text-nx-blue" aria-hidden="true" />
+                {t('draw.photo')}
+              </GameButton>
+              <input
+                ref={fileInputRef}
+                data-testid="drawing-file-input"
+                type="file"
+                accept="image/*"
+                onChange={(e) => void handleFilePicked(e)}
+                className="hidden"
+              />
+            </div>
+
+            <p className="text-[15px] font-bold leading-snug text-nx-muted">
+              {supportsVision ? t('draw.visionOn', { model: llmConfig.model }) : t('draw.visionOff')}
+            </p>
+
+            {/* 即時相機取景器 */}
+            {cameraActive && (
+              <div className="space-y-2.5 rounded-2xl border-2 border-nx-purple bg-nx-screen p-3 text-center">
+                <video ref={videoRef} playsInline muted className="mx-auto max-h-72 max-w-full rounded-xl bg-black" />
+                <div className="flex justify-center gap-2">
+                  <GameButton tone="grad" size="md" onClick={handleCapturePhoto}>
+                    <Camera size={22} strokeWidth={2.5} aria-hidden="true" />
+                    {t('draw.capture')}
+                  </GameButton>
+                  <GameButton tone="white" size="md" onClick={stopCamera}>
+                    {t('draw.cancel')}
+                  </GameButton>
+                </div>
+              </div>
+            )}
+
+            {scanError && <NoticeBox tone="error">{scanError}</NoticeBox>}
+
+            {isProcessing && (
+              <NoticeBox tone="info" icon={<Sparkles size={22} className="shrink-0 text-nx-purple" aria-hidden="true" />}>
+                {t('draw.processing')}
+              </NoticeBox>
+            )}
+
+            {scanResult && (
+              <div className="flex flex-col gap-3">
+                {/* 偵測狀態 + 去背靈敏度滑桿 */}
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border-2 border-nx-edge bg-nx-tint px-3.5 py-2.5">
+                  <div data-testid="aruco-detection-badge" className="text-[15px] font-black leading-snug">
+                    {scanResult.detected ? (
+                      <span className="text-nx-green">
+                        {t(scanResult.layout === 'quad' ? 'draw.detQuad' : 'draw.detSingle', { n: scanResult.matchedIds.length })}
+                      </span>
+                    ) : (
+                      <span className="text-nx-ink">{t('draw.detNone')}</span>
+                    )}
                   </div>
+                  <label className="flex min-h-12 items-center gap-2 text-[15px] font-bold text-nx-ink">
+                    <span>{t('draw.sens', { n: threshold })}</span>
+                    <input
+                      type="range"
+                      min={16}
+                      max={75}
+                      value={threshold}
+                      onChange={(e) => setThreshold(Number(e.target.value))}
+                      className="h-6 w-28 accent-nx-purple"
+                    />
+                  </label>
                 </div>
-              )}
 
-              {scanError && (
-                <div className="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs font-bold text-rose-700">
-                  {scanError}
-                </div>
-              )}
-
-              {isProcessing && (
-                <div className="rounded-2xl border border-indigo-200 bg-indigo-50 px-4 py-3 text-xs font-bold text-indigo-700">
-                  ✨ 正在偵測 ArUco 四角標記、校正透視並去除紙張底色...
-                </div>
-              )}
-
-              {scanResult && (
-                <div className="space-y-3">
-                  {/* 偵測狀態 + 去背靈敏度滑桿 */}
-                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-slate-50 px-4 py-2.5">
-                    <div data-testid="aruco-detection-badge" className="text-xs font-black">
-                      {scanResult.detected ? (
-                        <span className="text-emerald-700">
-                          ✅ 已精準辨識「{scanResult.layout === 'quad' ? '四格創作紙' : '單格大畫紙'}」（命中{' '}
-                          {scanResult.matchedIds.length}/4 個 ArUco 定位標記）
-                        </span>
-                      ) : (
-                        <span className="text-amber-700">
-                          🪄 未偵測到完整四角 ArUco 標記，已自動啟動「智慧置中去背」
-                        </span>
+                {/* 各槽位辨識結果與角色標記表單 */}
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  {slotDrafts.map((slot) => (
+                    <div
+                      key={slot.slotIndex}
+                      data-testid={`scanned-slot-${slot.slotIndex}`}
+                      className={cx(
+                        'rounded-[20px] border-2 p-3',
+                        slot.isEmpty
+                          ? 'border-nx-edge bg-nx-tint opacity-70'
+                          : slot.include
+                            ? 'border-nx-purple bg-white'
+                            : 'border-nx-edge bg-white'
                       )}
-                    </div>
-                    <label className="flex items-center gap-2 text-[11px] font-bold text-slate-600">
-                      <span>去背靈敏度：{threshold}</span>
-                      <input
-                        type="range"
-                        min={16}
-                        max={75}
-                        value={threshold}
-                        onChange={(e) => setThreshold(Number(e.target.value))}
-                        className="h-1.5 w-28 accent-indigo-600"
-                      />
-                    </label>
-                  </div>
-
-                  {/* 各槽位辨識結果與角色標記表單 */}
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                    {slotDrafts.map((slot) => (
-                      <div
-                        key={slot.slotIndex}
-                        data-testid={`scanned-slot-${slot.slotIndex}`}
-                        className={`rounded-2xl border p-3 transition ${
-                          slot.isEmpty
-                            ? 'border-slate-200 bg-slate-50/70 opacity-65'
-                            : slot.include
-                              ? 'border-indigo-300 bg-white shadow-xs'
-                              : 'border-slate-200 bg-white/80'
-                        }`}
-                      >
-                        <div className="mb-2 flex items-center justify-between gap-2">
-                          <span className="flex items-center gap-1.5 text-xs font-black text-slate-800">
-                            <span>{slot.hintLabel}</span>
-                            {slot.isDuplicate && (
-                              <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-black text-amber-800">
-                                ✓ 素材袋已有
-                              </span>
-                            )}
-                          </span>
-                          {slot.isEmpty ? (
-                            <span className="rounded-full bg-slate-200 px-2 py-0.5 text-[10px] font-bold text-slate-600">
-                              空白格（自動略過）
+                    >
+                      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                        <span className="flex flex-wrap items-center gap-1.5 text-base font-black text-nx-ink">
+                          <span>{localizeSlotHint(slot.hintLabel)}</span>
+                          {slot.isDuplicate && (
+                            <span className="rounded-full bg-nx-yellow px-2.5 py-0.5 text-sm font-black text-nx-ink">
+                              <Check size={14} strokeWidth={3} className="mr-0.5 inline" aria-hidden="true" />
+                              {t('draw.dup')}
                             </span>
-                          ) : (
-                            <label className="flex cursor-pointer items-center gap-1 text-xs font-black text-indigo-700">
-                              <input
-                                type="checkbox"
-                                checked={slot.include}
-                                onChange={(e) =>
-                                  setSlotDrafts((prev) =>
-                                    prev.map((p) =>
-                                      p.slotIndex === slot.slotIndex ? { ...p, include: e.target.checked } : p
-                                    )
-                                  )
-                                }
+                          )}
+                        </span>
+                        {slot.isEmpty ? (
+                          <span className="rounded-full bg-nx-panel px-2.5 py-1 text-sm font-bold text-nx-muted">
+                            {t('draw.slotEmpty')}
+                          </span>
+                        ) : (
+                          <label className="flex min-h-12 cursor-pointer items-center gap-2 rounded-full bg-nx-violet px-3 text-[15px] font-black text-nx-purple-deep">
+                            <input
+                              type="checkbox"
+                              checked={slot.include}
+                              onChange={(e) => patchSlot(slot.slotIndex, { include: e.target.checked })}
+                              className="h-6 w-6 accent-nx-purple"
+                            />
+                            <span>{t('draw.include')}</span>
+                          </label>
+                        )}
+                      </div>
+
+                      {!slot.isEmpty && (
+                        <div className="space-y-2.5">
+                          {/* 原畫去背 vs 32x32 掌機實機並排預覽 */}
+                          <div className="grid grid-cols-2 gap-2">
+                            <div className="nx-checker flex flex-col items-center rounded-xl border-2 border-nx-edge p-1.5">
+                              {slot.previewDataUrl ? (
+                                <img src={slot.previewDataUrl} alt={slot.name} className="h-20 w-20 object-contain" />
+                              ) : (
+                                <FileImage className="h-16 w-16 text-nx-muted" />
+                              )}
+                              <span className="mt-1 text-sm font-bold text-nx-ink">{t('draw.origLabel')}</span>
+                            </div>
+                            <div className="flex flex-col items-center justify-center rounded-xl border-2 border-nx-edge bg-nx-screen p-1.5">
+                              <img
+                                src={`data:image/svg+xml;utf8,${encodeURIComponent(slot.pixelSvg)}`}
+                                alt={t('draw.pixelAlt', { name: slot.name })}
+                                className="passport-pixelated h-20 w-20 object-contain"
                               />
-                              <span>匯入此格</span>
-                            </label>
+                              <span className="mt-1 text-sm font-bold text-nx-mint">{t('draw.pixelLabel')}</span>
+                            </div>
+                          </div>
+
+                          {/* 基本資料標記 */}
+                          <input
+                            aria-label={t('draw.nameLabel')}
+                            value={slot.name}
+                            onChange={(e) => patchSlot(slot.slotIndex, { name: e.target.value })}
+                            placeholder={t('draw.namePh')}
+                            className={inputClass}
+                          />
+                          <SelectInput
+                            aria-label={t('draw.catLabel')}
+                            value={slot.category}
+                            onChange={(e) => patchSlot(slot.slotIndex, { category: e.target.value as DrawingRoleCategory })}
+                          >
+                            {ROLE_OPTIONS.map((opt) => (
+                              <option key={opt.value} value={opt.value}>
+                                {opt.emoji} {t(opt.key)}
+                              </option>
+                            ))}
+                          </SelectInput>
+                          <input
+                            aria-label={t('draw.descLabel')}
+                            value={slot.description}
+                            onChange={(e) => patchSlot(slot.slotIndex, { description: e.target.value })}
+                            placeholder={t('draw.descPh')}
+                            className={inputClass}
+                          />
+
+                          {/* 雙模式切換：100% 真跡 vs AI 臨摹重繪 */}
+                          <div role="radiogroup" aria-label={t('draw.modeLabel')} className="grid grid-cols-2 gap-1 rounded-full bg-nx-panel p-1">
+                            {(
+                              [
+                                ['trace', 'draw.modeTrace'],
+                                ['ai-imitate', 'draw.modeAi'],
+                              ] as const
+                            ).map(([mode, key]) => (
+                              <button
+                                key={mode}
+                                type="button"
+                                role="radio"
+                                aria-checked={slot.useMode === mode}
+                                onClick={() => patchSlot(slot.slotIndex, { useMode: mode })}
+                                className={cx(
+                                  'nx-flat min-h-12 rounded-full px-1 text-[15px] font-black',
+                                  slot.useMode === mode ? 'bg-nx-purple text-white shadow-nx-soft' : 'bg-transparent text-nx-ink'
+                                )}
+                              >
+                                {t(key)}
+                              </button>
+                            ))}
+                          </div>
+                          {slot.useMode === 'trace' && (
+                            <p className="text-sm font-bold leading-snug text-nx-muted">{t('draw.traceNote')}</p>
+                          )}
+                          {slot.useMode === 'ai-imitate' && supportsVision && (
+                            <p className="text-sm font-bold leading-snug text-nx-purple-deep">
+                              {t('draw.aiNote', { provider: llmConfig.provider })}
+                            </p>
+                          )}
+                          {slot.useMode === 'ai-imitate' && !supportsVision && (
+                            <p className="text-sm font-bold leading-snug text-nx-ember">
+                              {t('draw.aiNoVision', { model: llmConfig.model })}
+                            </p>
                           )}
                         </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
 
-                        {!slot.isEmpty && (
-                          <div className="space-y-2.5">
-                            {/* 原畫去背 vs 32x32 掌機實機並排預覽 */}
-                            <div className="grid grid-cols-2 gap-2">
-                              <div className="flex flex-col items-center rounded-xl border border-slate-200 bg-[linear-gradient(45deg,#f1f5f9_25%,transparent_25%,transparent_75%,#f1f5f9_75%),linear-gradient(45deg,#f1f5f9_25%,#ffffff_25%,#ffffff_75%,#f1f5f9_75%)] bg-[length:12px_12px] bg-[position:0_0,6px_6px] p-1.5">
-                                {slot.previewDataUrl ? (
-                                  <img
-                                    src={slot.previewDataUrl}
-                                    alt={slot.name}
-                                    className="h-20 w-20 object-contain"
-                                  />
-                                ) : (
-                                  <FileImage className="h-16 w-16 text-slate-400" />
-                                )}
-                                <span className="mt-1 text-[10px] font-bold text-slate-500">
-                                  去背原畫
-                                </span>
-                              </div>
-                              <div className="flex flex-col items-center justify-center rounded-xl border border-slate-700 bg-slate-900 p-1.5">
-                                <img
-                                  src={`data:image/svg+xml;utf8,${encodeURIComponent(slot.pixelSvg)}`}
-                                  alt={`${slot.name} 掌機像素預覽`}
-                                  className="passport-pixelated h-20 w-20 object-contain"
-                                />
-                                <span className="mt-1 text-[10px] font-bold text-emerald-300">
-                                  32×32 掌機真跡
-                                </span>
-                              </div>
-                            </div>
+                {/* 匯入按鈕固定在底部：卡片再多也看得到 */}
+                <div className="sticky bottom-0 z-10 -mx-4 border-t-2 border-nx-edge bg-white px-4 py-3">
+                  <GameButton
+                    tone="grad"
+                    size="lg"
+                    fullWidth
+                    data-testid="confirm-import-drawings-btn"
+                    onClick={handleConfirmImport}
+                  >
+                    <Check size={22} strokeWidth={3} aria-hidden="true" />
+                    {t('draw.import', { n: includedCount })}
+                  </GameButton>
+                </div>
+              </div>
+            )}
 
-                            {/* 基本資料標記 */}
-                            <div className="grid grid-cols-2 gap-1.5">
-                              <input
-                                value={slot.name}
-                                onChange={(e) =>
-                                  setSlotDrafts((prev) =>
-                                    prev.map((p) =>
-                                      p.slotIndex === slot.slotIndex ? { ...p, name: e.target.value } : p
-                                    )
-                                  )
-                                }
-                                placeholder="角色名稱（如：奶油小金魚）"
-                                className="rounded-lg border border-slate-200 px-2 py-1.5 text-xs font-bold"
-                              />
-                              <select
-                                value={slot.category}
-                                onChange={(e) =>
-                                  setSlotDrafts((prev) =>
-                                    prev.map((p) =>
-                                      p.slotIndex === slot.slotIndex
-                                        ? { ...p, category: e.target.value as DrawingRoleCategory }
-                                        : p
-                                    )
-                                  )
-                                }
-                                className="rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs font-bold"
-                              >
-                                {ROLE_OPTIONS.map((opt) => (
-                                  <option key={opt.value} value={opt.value}>
-                                    {opt.emoji} {opt.label}
-                                  </option>
-                                ))}
-                              </select>
-                            </div>
+            {!scanResult && !cameraActive && (
+              <div className="flex flex-col items-center gap-3 rounded-2xl border-2 border-dashed border-nx-edge bg-nx-tint p-5 text-center">
+                <Sparkles size={36} className="text-nx-purple" aria-hidden="true" />
+                <p className="text-base font-bold leading-relaxed text-nx-ink">{t('draw.emptyHint')}</p>
+                <GameButton tone="white" size="sm" onClick={() => setActiveTab('sheet')}>
+                  <Printer size={18} strokeWidth={2.5} className="text-nx-purple" aria-hidden="true" />
+                  {t('draw.goSheet')}
+                </GameButton>
+              </div>
+            )}
+          </div>
+        )}
 
-                            <input
-                              value={slot.description}
-                              onChange={(e) =>
-                                setSlotDrafts((prev) =>
-                                  prev.map((p) =>
-                                    p.slotIndex === slot.slotIndex
-                                      ? { ...p, description: e.target.value }
-                                      : p
+        {activeTab === 'gallery' && (
+          <div className="flex flex-col gap-3">
+            {savedDrawings.length === 0 ? (
+              <div className="rounded-2xl border-2 border-dashed border-nx-edge bg-nx-tint p-6 text-center text-base font-bold text-nx-muted">
+                {t('draw.galEmpty')}
+              </div>
+            ) : (
+              <>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="min-w-0 flex-1 text-[15px] font-bold leading-snug text-nx-muted">{t('draw.galHint')}</span>
+                  <GameButton tone="white" size="sm" raised={false} onClick={() => onSaveDrawings([])}>
+                    <RotateCcw size={18} strokeWidth={2.5} className="text-nx-rose" aria-hidden="true" />
+                    {t('draw.clear')}
+                  </GameButton>
+                </div>
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  {savedDrawings.map((item) => {
+                    const roleInfo = ROLE_OPTIONS.find((r) => r.value === item.category) || ROLE_OPTIONS[0];
+                    return (
+                      <div
+                        key={item.id}
+                        className={cx(
+                          'flex items-start gap-3 rounded-[20px] border-2 p-2.5',
+                          item.selected ? 'border-nx-purple bg-nx-tint' : 'border-nx-edge bg-white'
+                        )}
+                      >
+                        <img
+                          src={`data:image/svg+xml;utf8,${encodeURIComponent(item.pixelSvg)}`}
+                          alt={item.name}
+                          className="passport-pixelated h-16 w-16 shrink-0 rounded-xl border-2 border-nx-edge bg-nx-screen p-1 object-contain"
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="truncate text-base font-black text-nx-ink">{item.name}</span>
+                            <span className="rounded-full bg-nx-violet px-2 py-0.5 text-sm font-black text-nx-purple-deep">
+                              {roleInfo.emoji} {t(roleInfo.key)}
+                            </span>
+                          </div>
+                          <div className="mt-0.5 truncate font-mono text-sm text-nx-muted">key: {item.assetKey}</div>
+                          <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                            <GameButton
+                              tone={item.selected ? 'purple' : 'white'}
+                              size="sm"
+                              raised={false}
+                              aria-pressed={item.selected}
+                              onClick={() =>
+                                onSaveDrawings(
+                                  savedDrawings.map((d) => (d.id === item.id ? { ...d, selected: !d.selected } : d))
+                                )
+                              }
+                            >
+                              {item.selected ? (
+                                <>
+                                  <Check size={18} strokeWidth={3} aria-hidden="true" />
+                                  {t('draw.useOn')}
+                                </>
+                              ) : (
+                                t('draw.useOff')
+                              )}
+                            </GameButton>
+                            <GameButton
+                              tone="white"
+                              size="sm"
+                              raised={false}
+                              onClick={() =>
+                                onSaveDrawings(
+                                  savedDrawings.map((d) =>
+                                    d.id === item.id
+                                      ? { ...d, useMode: d.useMode === 'trace' ? 'ai-imitate' : 'trace' }
+                                      : d
                                   )
                                 )
                               }
-                              placeholder="補充說明（如：戴橘色皇冠、會吐泡泡攻擊）"
-                              className="w-full rounded-lg border border-slate-200 px-2 py-1.5 text-xs"
-                            />
-
-                            {/* 雙模式切換：100% 真跡 vs AI 臨摹重繪 */}
-                            <div className="grid grid-cols-2 gap-1 rounded-xl bg-slate-100 p-1">
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setSlotDrafts((prev) =>
-                                    prev.map((p) =>
-                                      p.slotIndex === slot.slotIndex ? { ...p, useMode: 'trace' } : p
-                                    )
-                                  )
-                                }
-                                className={`rounded-lg py-1 text-[11px] font-black transition ${
-                                  slot.useMode === 'trace'
-                                    ? 'bg-emerald-600 text-white shadow-2xs'
-                                    : 'text-slate-600'
-                                }`}
-                              >
-                                🖍️ 100% 真跡直匯
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setSlotDrafts((prev) =>
-                                    prev.map((p) =>
-                                      p.slotIndex === slot.slotIndex
-                                        ? { ...p, useMode: 'ai-imitate' }
-                                        : p
-                                    )
-                                  )
-                                }
-                                className={`rounded-lg py-1 text-[11px] font-black transition ${
-                                  slot.useMode === 'ai-imitate'
-                                    ? 'bg-indigo-600 text-white shadow-2xs'
-                                    : 'text-slate-600'
-                                }`}
-                              >
-                                ✨ AI 臨摹 85~100%
-                              </button>
-                            </div>
-                            {slot.useMode === 'ai-imitate' && !supportsVision && (
-                              <p className="text-[10px] font-bold text-amber-700">
-                                ⚠️ 目前模型（{llmConfig.model}）為純文字，將自動改用「真跡直匯」；若要看圖臨摹請於設定選 Gemini 或 deepseek-flash。
-                              </p>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-
-                  <button
-                    type="button"
-                    data-testid="confirm-import-drawings-btn"
-                    onClick={handleConfirmImport}
-                    className="flex min-h-12 w-full items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-indigo-600 to-pink-500 px-5 py-2.5 text-sm font-black text-white shadow-lg hover:brightness-110 active:scale-99"
-                  >
-                    <Check className="h-4 w-4" />
-                    <span>
-                      ✨ 匯入選中畫作 ({slotDrafts.filter((s) => s.include && !s.isEmpty).length} 個) 並附帶給 AI 創作
-                    </span>
-                  </button>
-                </div>
-              )}
-
-              {!scanResult && !cameraActive && (
-                <div className="rounded-2xl border border-dashed border-slate-300 bg-slate-50/70 p-6 text-center text-xs text-slate-500">
-                  <Sparkles className="mx-auto mb-2 h-8 w-8 text-indigo-400" />
-                  尚未選擇畫作照片！先到「1. 下載 A4 畫紙」印出畫紙，或直接用白紙畫完拍一張上傳試試吧！
-                </div>
-              )}
-            </div>
-          )}
-
-          {activeTab === 'gallery' && (
-            <div className="space-y-3">
-              {savedDrawings.length === 0 ? (
-                <div className="rounded-2xl border border-dashed border-slate-300 p-8 text-center text-xs text-slate-500">
-                  目前素材袋裡還沒有手繪畫作，到「2. 掃描／匯入畫作」掃描一張吧！
-                </div>
-              ) : (
-                <>
-                  <div className="flex items-center justify-between text-xs text-slate-600">
-                    <span className="font-bold">勾選「使用中」的畫作會在下次 AI 創作／修改時自動帶入</span>
-                    <button
-                      type="button"
-                      onClick={() => onSaveDrawings([])}
-                      className="flex items-center gap-1 font-bold text-rose-600 hover:underline"
-                    >
-                      <RotateCcw className="h-3.5 w-3.5" />
-                      全部清空
-                    </button>
-                  </div>
-                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                    {savedDrawings.map((item) => {
-                      const roleInfo = ROLE_OPTIONS.find((r) => r.value === item.category) || ROLE_OPTIONS[0];
-                      return (
-                        <div
-                          key={item.id}
-                          className={`flex items-center gap-3 rounded-2xl border p-2.5 ${
-                            item.selected ? 'border-indigo-400 bg-indigo-50/40' : 'border-slate-200 bg-white'
-                          }`}
-                        >
-                          <img
-                            src={`data:image/svg+xml;utf8,${encodeURIComponent(item.pixelSvg)}`}
-                            alt={item.name}
-                            className="passport-pixelated h-14 w-14 shrink-0 rounded-xl border border-slate-700 bg-slate-900 p-1 object-contain"
-                          />
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-1.5">
-                              <span className="truncate text-xs font-black text-slate-900">{item.name}</span>
-                              <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-bold text-slate-600">
-                                {roleInfo.emoji} {roleInfo.label}
-                              </span>
-                            </div>
-                            <div className="mt-0.5 truncate font-mono text-[10px] text-slate-500">
-                              key: {item.assetKey}
-                            </div>
-                            <div className="mt-1.5 flex items-center gap-1.5">
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  onSaveDrawings(
-                                    savedDrawings.map((d) =>
-                                      d.id === item.id ? { ...d, selected: !d.selected } : d
-                                    )
-                                  )
-                                }
-                                className={`rounded-lg px-2 py-0.5 text-[10px] font-black ${
-                                  item.selected
-                                    ? 'bg-indigo-600 text-white'
-                                    : 'border border-slate-300 bg-white text-slate-600'
-                                }`}
-                              >
-                                {item.selected ? '✓ 創作使用中' : '點此啟用'}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  onSaveDrawings(
-                                    savedDrawings.map((d) =>
-                                      d.id === item.id
-                                        ? {
-                                            ...d,
-                                            useMode: d.useMode === 'trace' ? 'ai-imitate' : 'trace',
-                                          }
-                                        : d
-                                    )
-                                  )
-                                }
-                                className="rounded-lg border border-slate-200 bg-white px-2 py-0.5 text-[10px] font-bold text-slate-700"
-                              >
-                                {item.useMode === 'trace' ? '🖍️ 真跡' : '✨ AI 臨摹'}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  onSaveDrawings(savedDrawings.filter((d) => d.id !== item.id))
-                                }
-                                className="ml-auto rounded-lg p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
-                                title="刪除"
-                              >
-                                <Trash2 className="h-3.5 w-3.5" />
-                              </button>
-                            </div>
+                            >
+                              {item.useMode === 'trace' ? t('draw.modeTraceShort') : t('draw.modeAiShort')}
+                            </GameButton>
+                            <IconButton
+                              tone="white"
+                              className="ml-auto"
+                              aria-label={t('draw.delete', { name: item.name })}
+                              title={t('draw.delete', { name: item.name })}
+                              onClick={() => onSaveDrawings(savedDrawings.filter((d) => d.id !== item.id))}
+                            >
+                              <Trash2 size={20} strokeWidth={2.5} className="text-nx-rose" aria-hidden="true" />
+                            </IconButton>
                           </div>
                         </div>
-                      );
-                    })}
-                  </div>
-                </>
-              )}
-            </div>
-          )}
-        </div>
-      </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </>
+            )}
+          </div>
+        )}
+      </Sheet>
     </div>
   );
 };

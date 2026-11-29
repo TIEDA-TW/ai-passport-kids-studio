@@ -24,3 +24,15 @@ __pycache__/
 Thumbs.db
 .vscode/
 .idea/
+
+# 代理工具與瀏覽器自動化的本機暫存（頁面快照可能含設定頁內容，嚴禁提交）
+.claude/
+.playwright-mcp/
+.font-src/
+
+# 注音字體原始下載（大檔，可由 scripts/build-zhuyin-font.py 說明重新取得）
+.font-src/
+
+# 開發過程文件與素材來源（審查報告、截圖、Codex 參考圖約 146 MB、素材比對頁）：只保留在本機
+# 注意：scripts/build-sprites.py 重新產生素材時需要 docs/asset-refs/cells，成品 public/assets/sprites.v1.json 已納入版本庫
+docs/

@@ -1043,18 +1043,25 @@ class Display:
         self._cmds.append((y, y + h, 4, txt, x, y, _to_color(color, WHITE), px, mul, bg_val))
         self._pending_flush = True
 
-    def text_center(self, text_str, y=0, color=WHITE, size=1, bg=None, **kw):
-        if size == 1:
-            if "scale" in kw:
-                size = kw["scale"]
-            elif "font_size" in kw:
-                size = kw["font_size"]
-        if bg is None and "bg_color" in kw:
-            bg = kw["bg_color"]
+    def text_center(self, text_str, *args, **kw):
+        # 標準寫法：text_center(text, y, color, size, bg)。
+        # 防呆：LLM 常寫成 text_center(text, cx, y, color, size=2)（多給一個中心 x），
+        # 若固定簽章會因 size 重複而 TypeError；這裡辨識後改以 cx 為中心置中。（與模擬器墊片一致）
+        a = list(args)
+        cx = None
+        if len(a) >= 3 and isinstance(a[2], int) and not (1 <= a[2] <= 8):
+            cx = a.pop(0)
+        elif len(a) == 2 and "color" in kw:
+            cx = a.pop(0)
+        y = a[0] if len(a) > 0 else kw.get("y", 0)
+        color = a[1] if len(a) > 1 else kw.get("color", WHITE)
+        size = a[2] if len(a) > 2 else kw.get("size", kw.get("scale", kw.get("font_size", 1)))
+        bg = a[3] if len(a) > 3 else kw.get("bg", kw.get("bg_color", None))
         if text_str is None:
             return
         w, _ = self._text_metrics(text_str, size)
-        x = max(0, (self.WIDTH - w) // 2)
+        mid = self.WIDTH // 2 if cx is None else _to_int(cx, self.WIDTH // 2)
+        x = max(0, min(self.WIDTH - w, mid - w // 2)) if w < self.WIDTH else 0
         self.text(text_str, x, y, color, size=size, bg=bg)
 
     def _fb_draw_bitmap_2b(self, fb, y0, band_end, raw, rows, cx, y, col_be, mul):
@@ -1347,6 +1354,7 @@ class Display:
 
         for band_idx in range(_NUM_BANDS):
             buttons.sample()
+            audio._pump()
             y0 = band_idx * _BAND_H
             y1 = y0 + _BAND_H
             band_cmds = [c for c in cmds if c[1] > y0 and c[0] < y1]
@@ -1431,8 +1439,87 @@ _SFX_PRESETS = {
 }
 
 
+# ===== 音訊引擎（音訊工程師負責區塊）=====
+#
+# 設計說明與取捨（I2S(0) 16 kHz / 16-bit / 單聲道，1 ms = 32 bytes）：
+# 1. 舊版 BGM 每拍只寫 36 ms 方波，因為 I2S.write() 在阻塞模式下，寫入量超過 DMA 緩衝
+#    (ibuf) 就會「等到喇叭播完」才返回；寫完整一個音（例如 220 ms）會讓主迴圈卡住整整一拍。
+# 2. 新版改成「音訊幫浦 (_pump)」：記錄已排入 DMA 的音訊大約播到哪個時間點 (_buf_end)，
+#    每次只補「已經播掉的量」，讓緩衝區維持約 _AHEAD_MS 的預存量，且單次 write 不超過
+#    _CHUNK（= ibuf/4）。因為寫入量永遠小於緩衝剩餘空間，write() 幾乎是立即返回，
+#    一個音可以完整持續（85% 發聲 + 15% 斷音），同時不拖慢畫面。
+# 3. 幫浦在主迴圈每圈呼叫，也在 display.show() 每畫完一條 32px 條帶時呼叫，
+#    避免整頁重繪 (~數十 ms) 期間緩衝見底。代價：若使用者 on_frame 本身卡超過約 60 ms，
+#    音樂會出現短暫斷音（不會當機、不會阻塞）。
+# 4. TX ibuf 由 2048 提高到 4096（128 ms，多佔約 2 KB 內部 RAM），預存 64 ms：
+#    音效 (beep/sfx) 仍是阻塞寫入、會排在已預存的音樂之後，最多延遲約 64 ms，且播音效時
+#    音樂時間軸順延（不混音，C3 沒有多餘 CPU 做即時混音）。
+# 5. 方波以「整數個週期的快取波形」產生，修正舊版 half_period 整數除法造成高音偏高
+#    （C6 舊版約 1143 Hz、新版誤差 < 0.3%），並以 LRU 快取最多 8 組波形避免 GC 抖動。
+# 6. 麥克風與喇叭共用 I2S(0)：只要 mic.level() 在最近 _MIC_HOLD_MS 內被呼叫過，
+#    幫浦就暫停（不搶 I2S、不來回 init/deinit），麥克風停用後音樂自動接續。
+# 7. 錄音片段 (play_clip) 從 FAT 檔案以 1 KB 緩衝分塊 readinto 寫入 I2S，不會整段載入 RAM；
+#    片段優先於背景音樂，播完後音樂從暫停處接續。
+
+_SR = 16000
+_BPMS = 32
+_TX_IBUF = 4096
+_AHEAD_MS = 64
+_CHUNK = 1024
+_WAVE_TARGET = 256
+_WAVE_CACHE = 8
+_SFX_AMP = 4800
+_BGM_AMP_MAX = 4000
+_BGM_GATE = 85
+_MIC_HOLD_MS = 300
+_BGM_MAX_NOTES = 128
+_BGM_MAX_BEATS = 16
+_TAG_SFX = {"score": "coin", "start": "start", "gameover": "gameover"}
+
+
+def _flatten_notes(notes):
+    """把 ((freq, beats), ...) 或 (freq, freq, ...) 轉成扁平 [f, b, f, b, ...]（與模擬器墊片一致）"""
+    flat = []
+    if not isinstance(notes, (tuple, list)):
+        return flat
+    for item in notes:
+        if len(flat) >= _BGM_MAX_NOTES * 2:
+            break
+        if isinstance(item, (tuple, list)) and len(item) >= 2:
+            f = max(0, min(4000, _to_int(item[0], 0)))
+            b = max(1, min(_BGM_MAX_BEATS, _to_int(item[1], 1)))
+        else:
+            f = max(0, min(4000, _to_int(item, 0)))
+            b = 1
+        flat.append(f)
+        flat.append(b)
+    return flat
+
+
+def _build_square(freq, amp):
+    """產生含 k 個完整週期、長度約 256 取樣的方波（相位累加，頻率誤差 < 0.3%）"""
+    f = max(80, min(4000, int(freq)))
+    k = max(1, (f * _WAVE_TARGET + _SR // 2) // _SR)
+    n = max(2, (k * _SR + f // 2) // f)
+    buf = bytearray(n * 2)
+    a = max(0, min(32000, int(amp)))
+    hi0, hi1 = a & 0xFF, (a >> 8) & 0xFF
+    neg = (-a) & 0xFFFF
+    lo0, lo1 = neg & 0xFF, (neg >> 8) & 0xFF
+    k2 = 2 * k
+    for i in range(n):
+        j = i * 2
+        if ((i * k2) // n) & 1:
+            buf[j] = lo0
+            buf[j + 1] = lo1
+        else:
+            buf[j] = hi0
+            buf[j + 1] = hi1
+    return buf
+
+
 class Audio:
-    """ES8311 + 單例 I2S(0) 合成方波蜂鳴、滑音掃頻與復古音效"""
+    """ES8311 + 單例 I2S(0)：方波音效、非阻塞背景音樂幫浦、錄音片段串流播放"""
 
     def __init__(self):
         self._muted = False
@@ -1440,12 +1527,34 @@ class Audio:
         self._codec = None
         self._tx = None
         self._silence = b"\x00" * 256
-        self._bgm_notes = []
+        self._zeros = bytearray(512)
+        self._waves = {}
+        self._wave_keys = []
+        self._buf_end = time.ticks_ms() if hasattr(time, "ticks_ms") else 0
+        self._buf_rem = 0
+        self._bgm_vol = 60
+        # 背景音樂狀態（扁平 f,b 序列；位置在 stop 後保留，供 resume 接續）
+        self._bgm = []
+        self._bgm_n = 0
         self._bgm_idx = 0
         self._bgm_tempo_ms = 220
         self._bgm_loop = True
-        self._bgm_next_ms = 0
         self._bgm_active = False
+        self._seg_left = 0
+        self._seg_wave = None
+        self._seg_pos = 0
+        self._seg_tone = False
+        self._seg_gap = 0
+        # 平台注入（platform_media.py / 單檔匯出前置區塊）
+        self._plat_lock = False
+        self._library = {}
+        self._clips = {}
+        self._sfx_clip = {}
+        # 錄音片段串流
+        self._clip_f = None
+        self._clip_id = None
+        self._clip_t0 = 0
+        self._clip_buf = None
         try:
             if ES8311 is not None:
                 self._codec = ES8311()
@@ -1454,14 +1563,16 @@ class Audio:
         except Exception:
             self._ready = False
 
+    # ---------- I2S 通道 ----------
     def release(self):
-        """安全釋放 TX 通道，供麥克風 RX 輪流共用 I2S(0)"""
+        """安全釋放 TX 通道，供麥克風 RX 輪流共用 I2S(0)（已排入的音訊會被捨棄）"""
         if self._tx is not None:
             try:
                 self._tx.deinit()
             except Exception:
                 pass
             self._tx = None
+        self._mark_empty()
 
     def _ensure_tx(self):
         if self._tx is not None:
@@ -1471,26 +1582,55 @@ class Audio:
         mic.release()
         self._tx = I2S(
             0, sck=Pin(5), ws=Pin(3), sd=Pin(2), mck=Pin(6),
-            mode=I2S.TX, bits=16, format=I2S.MONO, rate=16000, ibuf=2048
+            mode=I2S.TX, bits=16, format=I2S.MONO, rate=_SR, ibuf=_TX_IBUF
         )
+        self._mark_empty()
         return self._tx
 
-    def _write_tone(self, tx, freq, ms):
-        import struct
-        rate = 16000
-        f = max(80, min(4000, int(freq)))
-        half_period = max(2, rate // (2 * f))
-        period_bytes = bytearray(half_period * 4)
-        for i in range(half_period):
-            struct.pack_into("<h", period_bytes, i * 2, 4800)
-            struct.pack_into("<h", period_bytes, (half_period + i) * 2, -4800)
-        total_samples = max(64, int(rate * max(15, min(500, int(ms))) / 1000))
-        repeats = max(1, total_samples // (half_period * 2))
-        for _ in range(repeats):
-            tx.write(period_bytes)
+    def _mark_empty(self):
+        """標記 DMA 緩衝為空（下一次幫浦會以當下時間重新起算）"""
+        self._buf_end = time.ticks_add(time.ticks_ms(), -1000)
+        self._buf_rem = 0
 
+    def _account(self, t0, nbytes):
+        """記帳：nbytes 音訊排在目前緩衝尾端之後播放"""
+        if time.ticks_diff(self._buf_end, t0) < 0:
+            self._buf_end = t0
+            self._buf_rem = 0
+        total = self._buf_rem + nbytes
+        self._buf_end = time.ticks_add(self._buf_end, total // _BPMS)
+        self._buf_rem = total % _BPMS
+
+    def _wave(self, freq, amp):
+        key = (int(freq), int(amp))
+        w = self._waves.get(key)
+        if w is None:
+            if len(self._wave_keys) >= _WAVE_CACHE:
+                old = self._wave_keys.pop(0)
+                self._waves.pop(old, None)
+            w = _build_square(freq, amp)
+            self._waves[key] = w
+            self._wave_keys.append(key)
+        return w
+
+    def _write_tone(self, tx, freq, ms, amp=_SFX_AMP):
+        """阻塞寫入一段方波（僅供短音效使用），回傳寫入 bytes 數"""
+        wave = self._wave(freq, amp)
+        total = max(64, int(_SR * max(15, min(500, int(ms))) // 1000)) * 2
+        mv = memoryview(wave)
+        size = len(wave)
+        left = total
+        while left > 0:
+            n = size if left > size else left
+            tx.write(mv[:n])
+            left -= n
+        return total
+
+    # ---------- 音效 ----------
     def mute(self, value=True):
         self._muted = bool(value)
+        if self._muted:
+            self._close_clip()
 
     def beep(self, freq=880, ms=120, **kw):
         if "duration" in kw and ms == 120:
@@ -1501,8 +1641,10 @@ class Audio:
             tx = self._ensure_tx()
             if tx is None:
                 return
-            self._write_tone(tx, _to_int(freq, 880), _to_int(ms, 120))
+            t0 = time.ticks_ms()
+            n = self._write_tone(tx, _to_int(freq, 880), _to_int(ms, 120))
             tx.write(self._silence)
+            self._account(t0, n + len(self._silence))
         except Exception:
             pass
 
@@ -1516,13 +1658,16 @@ class Audio:
             tx = self._ensure_tx()
             if tx is None:
                 return
+            t0 = time.ticks_ms()
             steps = 8
             seg_ms = max(15, _to_int(ms, 120) // steps)
             f0, f1 = _to_int(hz_start, 440), _to_int(hz_end, 880)
+            n = 0
             for idx in range(steps):
                 cur_f = f0 + ((f1 - f0) * idx) // (steps - 1)
-                self._write_tone(tx, cur_f, seg_ms)
+                n += self._write_tone(tx, cur_f, seg_ms)
             tx.write(self._silence)
+            self._account(t0, n + len(self._silence))
         except Exception:
             pass
 
@@ -1538,10 +1683,16 @@ class Audio:
                     time.sleep_ms(d)
 
     def sfx(self, name):
-        """播放內建復古掌機音效 (click/jump/coin/hit/gameover/win/start/powerup)"""
+        """播放內建復古掌機音效 (click/jump/coin/hit/gameover/win/start/powerup)
+        若作品有對應時機的錄音（得分→coin、開始→start、結束→gameover），改播該錄音"""
         if not name:
             return
-        preset = _SFX_PRESETS.get(str(name).lower())
+        key = str(name).lower()
+        cid = self._sfx_clip.get(key)
+        if cid is not None:
+            self.play_clip(cid)
+            return
+        preset = _SFX_PRESETS.get(key)
         if not preset:
             return
         kind = preset[0]
@@ -1552,67 +1703,296 @@ class Audio:
         elif kind == "melody":
             self.play_melody(preset[1])
 
-    def bgm_start(self, notes, tempo_ms=220, loop=True, **kw):
-        """非阻塞背景音樂播放器：接受 ((freq, beats), ...) 或頻率序列於主迴圈平滑節拍觸發"""
-        if "tempo" in kw and tempo_ms == 220:
-            tempo_ms = kw["tempo"]
-        if not isinstance(notes, (tuple, list)):
-            return
-        parsed = []
-        for item in notes:
-            if len(parsed) >= 64:
-                break
-            if isinstance(item, (tuple, list)) and len(item) >= 2:
-                f = max(0, _to_int(item[0], 0))
-                b = max(1, min(8, _to_int(item[1], 1)))
-                parsed.append((f, b))
-            else:
-                f = max(0, _to_int(item, 0))
-                parsed.append((f, 1))
-        if not parsed:
-            return
-        self._bgm_notes = parsed
+    # ---------- 背景音樂 API（與模擬器墊片 100% 一致）----------
+    def _load_bgm(self, flat, tempo_ms, loop):
+        try:
+            from array import array
+            self._bgm = array("H", flat)
+        except Exception:
+            self._bgm = list(flat)
+        self._bgm_n = len(flat) // 2
         self._bgm_idx = 0
         self._bgm_tempo_ms = max(90, min(600, _to_int(tempo_ms, 220)))
         self._bgm_loop = bool(loop)
-        self._bgm_next_ms = time.ticks_ms()
+        self._seg_left = 0
+        self._seg_tone = False
+        self._seg_gap = 0
+
+    def bgm_start(self, notes, tempo_ms=220, loop=True, **kw):
+        """非阻塞背景音樂：notes 為 ((freq, beats), ...) 或頻率序列，0 = 休止
+        若平台已指定作品配樂，改為從頭播放平台配樂（學生在音樂工坊選的歌優先）"""
+        if "tempo" in kw and tempo_ms == 220:
+            tempo_ms = kw["tempo"]
+        if self._plat_lock:
+            self.bgm_restart()
+            return
+        flat = _flatten_notes(notes)
+        if not flat:
+            return
+        self._load_bgm(flat, tempo_ms, loop)
         self._bgm_active = True
 
-    def bgm_stop(self):
-        """停止背景音樂播放"""
-        self._bgm_active = False
+    def bgm_library(self, melody_id, tempo_ms=None, loop=True):
+        """播放內建旋律庫曲目（音符由平台注入）；回傳是否成功"""
+        if self._plat_lock:
+            self.bgm_restart()
+            return self._bgm_n > 0
+        entry = self._library.get(str(melody_id))
+        if not entry:
+            return False
+        self._load_bgm(entry[1], entry[0] if tempo_ms is None else tempo_ms, loop)
+        self._bgm_active = True
+        return True
 
-    def _tick_bgm(self, now_ms):
-        """主迴圈輕量拍點推播（維持短脈衝避免拖慢螢幕 FPS）"""
-        if not self._bgm_active or self._muted or not self._ready or not self._bgm_notes:
+    def bgm_stop(self):
+        """暫停背景音樂（保留目前位置，可用 bgm_resume() 接續）"""
+        self._bgm_active = False
+        self._seg_left = 0
+        self._seg_tone = False
+        self._seg_gap = 0
+
+    def bgm_pause(self):
+        self.bgm_stop()
+
+    def bgm_resume(self):
+        """從暫停處繼續播放背景音樂"""
+        if self._bgm_n <= 0:
             return
-        if time.ticks_diff(now_ms, self._bgm_next_ms) < 0:
+        if self._bgm_idx >= self._bgm_n:
+            self._bgm_idx = 0
+        self._bgm_active = True
+
+    def bgm_restart(self):
+        """從頭播放目前載入的背景音樂"""
+        if self._bgm_n <= 0:
             return
-        f, b = self._bgm_notes[self._bgm_idx]
-        if f > 0:
+        self._bgm_idx = 0
+        self._seg_left = 0
+        self._seg_tone = False
+        self._seg_gap = 0
+        self._bgm_active = True
+
+    def bgm_playing(self):
+        return bool(self._bgm_active)
+
+    def bgm_volume(self, level=60):
+        self._bgm_vol = max(0, min(100, _to_int(level, 60)))
+
+    # ---------- 錄音片段 API ----------
+    def _resolve_clip(self, name):
+        s = str(name)
+        if s in self._clips:
+            return s
+        if s.isdigit() and ("snd_" + s) in self._clips:
+            return "snd_" + s
+        for cid in sorted(self._clips):
+            if self._clips[cid][2] == s:
+                return cid
+        return None
+
+    def _close_clip(self):
+        if self._clip_f is not None:
             try:
-                tx = self._ensure_tx()
-                if tx is not None:
-                    self._write_tone(tx, f, min(36, self._bgm_tempo_ms // 3))
-                    tx.write(self._silence)
+                self._clip_f.close()
             except Exception:
                 pass
-        self._bgm_next_ms = time.ticks_ms() + self._bgm_tempo_ms * b
-        self._bgm_idx += 1
-        if self._bgm_idx >= len(self._bgm_notes):
-            if self._bgm_loop:
+        self._clip_f = None
+        self._clip_id = None
+
+    def play_clip(self, name="", **kw):
+        """播放學生錄音：name 可為 "snd_1"、槽號 1~6，或時機標籤 "score"/"start"/"gameover"
+        找不到錄音時以短嗶聲代替並回傳 False（遊戲不會出錯）"""
+        cid = self._resolve_clip(name)
+        if cid is None:
+            self.beep(660, 60)
+            return False
+        if self._muted or not self._ready:
+            return False
+        now = time.ticks_ms()
+        if self._clip_id == cid and self._clip_f is not None and time.ticks_diff(now, self._clip_t0) < 250:
+            return True
+        self._close_clip()
+        try:
+            self._clip_f = open("/" + self._clips[cid][0], "rb")
+        except Exception:
+            self._clip_f = None
+            self.beep(660, 60)
+            return False
+        if self._clip_buf is None:
+            self._clip_buf = bytearray(_CHUNK)
+        self._clip_id = cid
+        self._clip_t0 = now
+        return True
+
+    def stop_clip(self):
+        self._close_clip()
+
+    def clip_playing(self):
+        return self._clip_f is not None
+
+    def clip_ids(self):
+        return sorted(self._clips)
+
+    # ---------- 平台注入 ----------
+    def _platform_setup(self, bgm=None, library=None, clips=None, autostart=None):
+        """由平台在 import 時呼叫（platform_media.py 或單檔匯出前置區塊），每次呼叫完整重設
+        bgm: None = 不介入；"off" = 作品已取消音樂（靜音所有 bgm_start）；(tempo_ms, loop, (f,b,...)) = 作品配樂"""
+        self._close_clip()
+        self._library = dict(library) if library else {}
+        self._clips = dict(clips) if clips else {}
+        self._sfx_clip = {}
+        for cid in sorted(self._clips):
+            sfx_name = _TAG_SFX.get(self._clips[cid][2])
+            if sfx_name and sfx_name not in self._sfx_clip:
+                self._sfx_clip[sfx_name] = cid
+        was_lock = self._plat_lock
+        self._plat_lock = False
+        if bgm is None:
+            if was_lock:
+                self._bgm = []
+                self._bgm_n = 0
+                self.bgm_stop()
+            return
+        self._plat_lock = True
+        if bgm == "off":
+            self._bgm = []
+            self._bgm_n = 0
+            self.bgm_stop()
+        else:
+            self._load_bgm(_flatten_flat(bgm[2]), bgm[0], bgm[1])
+            self._bgm_active = True
+        if autostart:
+            self.play_clip(autostart)
+
+    # ---------- 幫浦 ----------
+    def _next_seg(self):
+        if self._seg_tone and self._seg_gap > 0:
+            self._seg_tone = False
+            self._seg_wave = None
+            self._seg_left = self._seg_gap
+            self._seg_gap = 0
+            return
+        if self._bgm_idx >= self._bgm_n:
+            if self._bgm_loop and self._bgm_n > 0:
                 self._bgm_idx = 0
             else:
                 self._bgm_active = False
+                self._seg_left = 0
+                return
+        i = self._bgm_idx * 2
+        f = self._bgm[i]
+        b = self._bgm[i + 1]
+        self._bgm_idx += 1
+        total = self._bgm_tempo_ms * b * _BPMS
+        amp = (_BGM_AMP_MAX * self._bgm_vol) // 100
+        if f > 0 and amp > 0:
+            tone = (total * _BGM_GATE // 100) & ~1
+            self._seg_tone = True
+            self._seg_gap = total - tone
+            self._seg_wave = self._wave(f, amp)
+            self._seg_pos = 0
+            self._seg_left = tone
+        else:
+            self._seg_tone = False
+            self._seg_gap = 0
+            self._seg_wave = None
+            self._seg_left = total
+
+    def _fill(self, tx, maxb):
+        """寫入至多 maxb bytes（不阻塞），回傳實際寫入量；0 = 目前沒有東西要播"""
+        if self._clip_f is not None:
+            mv = memoryview(self._clip_buf)
+            want = min(maxb, len(self._clip_buf)) & ~1
+            try:
+                n = self._clip_f.readinto(mv[:want])
+            except Exception:
+                n = 0
+            if n:
+                tx.write(mv[:n])
+                return n
+            self._close_clip()
+        if not self._bgm_active:
+            return 0
+        if self._seg_left <= 0:
+            self._next_seg()
+            if not self._bgm_active:
+                return 0
+        n = min(maxb, self._seg_left)
+        wave = self._seg_wave
+        if wave is None:
+            n = min(n, len(self._zeros))
+            tx.write(memoryview(self._zeros)[:n])
+        else:
+            size = len(wave)
+            p = self._seg_pos
+            n = min(n, size - p)
+            tx.write(memoryview(wave)[p:p + n])
+            p += n
+            self._seg_pos = 0 if p >= size else p
+        self._seg_left -= n
+        return n
+
+    def _pump(self, now_ms=None):
+        """補滿 I2S 緩衝至約 _AHEAD_MS（主迴圈與 display.show 條帶間呼叫，單次最多 _CHUNK bytes）"""
+        if self._muted or not self._ready:
+            return 0
+        if self._clip_f is None and not self._bgm_active:
+            return 0
+        now = time.ticks_ms() if now_ms is None else now_ms
+        if time.ticks_diff(now, mic._last_use) < _MIC_HOLD_MS:
+            return 0
+        ahead = time.ticks_diff(self._buf_end, now)
+        if ahead < 0:
+            ahead = 0
+            self._buf_end = now
+            self._buf_rem = 0
+        room = (_AHEAD_MS - ahead) * _BPMS - self._buf_rem
+        if room < 256:
+            return 0
+        if room > _CHUNK:
+            room = _CHUNK
+        room &= ~1
+        try:
+            tx = self._ensure_tx()
+            if tx is None:
+                return 0
+            written = 0
+            while written < room:
+                n = self._fill(tx, room - written)
+                if n <= 0:
+                    break
+                written += n
+            if written:
+                self._account(now, written)
+            return written
+        except Exception:
+            return 0
+
+    def _tick_bgm(self, now_ms):
+        """相容舊名稱：主迴圈每圈呼叫"""
+        self._pump(now_ms)
+
+
+def _flatten_flat(seq):
+    """平台資料已是扁平 (f, b, ...)；做安全夾限與上限截斷"""
+    out = []
+    if not isinstance(seq, (tuple, list)):
+        return out
+    n = min(len(seq) // 2, _BGM_MAX_NOTES)
+    for i in range(n):
+        out.append(max(0, min(4000, _to_int(seq[i * 2], 0))))
+        out.append(max(1, min(_BGM_MAX_BEATS, _to_int(seq[i * 2 + 1], 1))))
+    return out
 
 
 class Mic:
-    """ES8311 + I2S(0) 麥克風即時音量偵測 (0~100)"""
+    """ES8311 + I2S(0) 麥克風即時音量偵測 (0~100)；使用期間背景音樂幫浦會暫停讓出 I2S"""
 
     def __init__(self):
         self._rx = None
         self._buf = bytearray(512)
         self._smooth = 0
+        self._last_use = time.ticks_add(time.ticks_ms(), -100000) if hasattr(time, "ticks_add") else -100000
 
     def release(self):
         if self._rx is not None:
@@ -1641,6 +2021,7 @@ class Mic:
 
     def level(self):
         """讀取當前環境音量並映射為 0~100 整數，供吹氣／喊叫互動遊戲使用"""
+        self._last_use = time.ticks_ms()
         try:
             rx = self._ensure_rx()
             if rx is None:
@@ -1753,5 +2134,26 @@ def start(on_frame=None, on_button=None, fps=20):
             if frame_count % 40 == 0:
                 gc.collect()
 
-        audio._tick_bgm(now)
+        # 用最新時間補音訊緩衝（on_frame / show 可能已耗掉數十 ms）
+        audio._pump()
         time.sleep_ms(10)
+
+
+def _platform_setup(bgm=None, library=None, clips=None, autostart=None):
+    """平台媒體注入入口（瀏覽器打包時產生 platform_media.py；單檔 .py 匯出則於檔頭直接呼叫）"""
+    audio._platform_setup(bgm, library, clips, autostart)
+
+
+try:
+    import platform_media as _pm_media  # type: ignore[import-not-found]
+    _platform_setup(
+        getattr(_pm_media, "BGM", None),
+        getattr(_pm_media, "LIBRARY", None),
+        getattr(_pm_media, "CLIPS", None),
+        getattr(_pm_media, "AUTOSTART", None),
+    )
+    del _pm_media
+except ImportError:
+    pass
+except Exception as _pm_err:
+    print("platform_media 載入失敗:", _pm_err)

@@ -17,14 +17,23 @@ import {
 } from 'lucide-react';
 import { triggerHaptic } from '../hooks/usePwaInstall';
 import { flashFullFirmwareOverUsb } from '../services/espFlasher';
-import { syncViaRawRepl } from '../services/mpremoteWeb';
-import { detectDeviceCapabilities } from '../services/serialTransport';
+import type { PlatformMediaBundle } from '../services/mediaInjector';
+import { requestAiPassportPort, syncViaRawRepl } from '../services/mpremoteWeb';
+import { detectDeviceCapabilities, isPortSelectionCancelled } from '../services/serialTransport';
 import type { FlashProgress } from '../types/app';
+import { GameButton } from '../ui-next/ds/GameButton';
+import { Glyph } from '../ui-next/ds/Glyph';
+import { Card } from '../ui-next/ds/Surface';
+import { getLocale, isTraditionalChinese, t, useLocale } from '../ui-next/i18n/locale';
+import { hasCjk, localizeFlashMessage } from '../ui-next/i18n/serviceMessages';
+import { cx } from '../ui-next/tokens';
 
 interface DeviceHubViewProps {
   appName: string;
   mainPy: string;
   svgAssets?: Record<string, string>;
+  /** 作品背景音樂與錄音（音訊工程師：USB 同步與完整燒錄會一併寫入） */
+  media?: PlatformMediaBundle;
   isExportingBin?: boolean;
   isStandalone: boolean;
   isOnline: boolean;
@@ -33,13 +42,20 @@ interface DeviceHubViewProps {
   onExportJson: () => void;
   onDeviceTracebackFix: (traceback: string) => void;
   onOpenInstall: () => void;
+  /** 放在新介面的 Sheet 裡：不要自己的整頁捲動與外距 */
+  embedded?: boolean;
+  /** 是否顯示 .bin／.json 下載（新介面只在家長解鎖後顯示；.py 為無線傳檔必需，一律顯示） */
+  showParentDownloads?: boolean;
 }
 
-// 一級原生 App「裝置與下載中心」頁面（整合實體機燒錄、檔案匯出與單機 App 安裝）
+type PassportPort = Awaited<ReturnType<typeof requestAiPassportPort>>;
+
+// 裝進掌機：USB 同步／整機燒錄、Wi-Fi 傳檔說明、下載 .py；家長區另有 .bin／.json 與 App 安裝狀態
 export const DeviceHubView: React.FC<DeviceHubViewProps> = ({
   appName,
   mainPy,
   svgAssets,
+  media,
   isExportingBin,
   isStandalone,
   isOnline,
@@ -48,58 +64,102 @@ export const DeviceHubView: React.FC<DeviceHubViewProps> = ({
   onExportJson,
   onDeviceTracebackFix,
   onOpenInstall,
+  embedded,
+  showParentDownloads = true,
 }) => {
+  useLocale(); // 語言改變時重新渲染
   const caps = React.useMemo(() => detectDeviceCapabilities(), []);
   const [busy, setBusy] = React.useState(false);
   const [progress, setProgress] = React.useState<FlashProgress | null>(null);
+  const [rawDetail, setRawDetail] = React.useState<string | null>(null);
   const [deviceTraceback, setDeviceTraceback] = React.useState<string | null>(null);
   const [logs, setLogs] = React.useState<string[]>([]);
+  // 本元件自己組的訊息（已是目前語言）：顯示時不要再當成服務層的繁中訊息轉換
+  const ownMessages = React.useRef(new Set<string>());
+  const own = (m: string) => {
+    ownMessages.current.add(m);
+    return m;
+  };
 
   const appendLog = (txt: string) => {
     setLogs((prev) => [...prev.slice(-30), txt]);
   };
 
-  const handleRawReplSync = async () => {
+  // 錯誤訊息：繁中沿用原文；其他語言只顯示一般性說明，原文放進「給大人看的錯誤訊息」
+  const failMessage = (err: unknown, hintKey: 'hub.err.syncHint' | 'hub.err.flashHint', alwaysHint: boolean) => {
+    const raw = (err as Error).message || '';
+    const zh = isTraditionalChinese(getLocale());
+    const base = zh || !hasCjk(raw) ? raw : t('hub.err.generic');
+    setRawDetail(zh ? null : raw);
+    return alwaysHint ? `${base}${t(hintKey)}` : base;
+  };
+
+  // 兩段式序列埠：點擊後「第一件事」就跳出裝置選擇（使用者手勢會在長時間打包後過期），選好才開始準備檔案
+  const pickPort = async (anyDevice: boolean): Promise<PassportPort | null> => {
+    try {
+      return await requestAiPassportPort({ anyDevice });
+    } catch (err) {
+      if (isPortSelectionCancelled(err)) return null; // 使用者取消選擇：不算錯誤
+      setProgress({ stage: 'error', percent: 0, message: own(failMessage(err, 'hub.err.syncHint', false)) });
+      return null;
+    }
+  };
+
+  const handleRawReplSync = async (anyDevice = false) => {
+    const port = await pickPort(anyDevice);
+    if (!port) return;
     triggerHaptic(15);
     setBusy(true);
     setDeviceTraceback(null);
+    setRawDetail(null);
     setLogs([]);
     try {
+      // 作品媒體（背景音樂與錄音）一併同步
       const res = await syncViaRawRepl(
         mainPy,
         (percent, message) => setProgress({ stage: 'writing', percent, message }),
         appendLog,
-        svgAssets
+        svgAssets,
+        media,
+        { port }
       );
+      const skipped = res.skippedFiles?.length ?? 0;
       if (res.detectedTraceback) {
         setDeviceTraceback(res.detectedTraceback);
         setProgress({
           stage: 'error',
           percent: 100,
-          message: '檔案已傳入 AI Passport，但實機執行時發生程式錯誤！',
+          message: own(t('hub.msg.tbErr')),
         });
       } else {
         setProgress({
           stage: 'done',
           percent: 100,
-          message: '⚡ 1 秒極速同步完成！快看你的 AI Passport 螢幕！',
+          message: own(skipped > 0 ? t('hub.msg.syncDoneSkip', { n: skipped }) : t('hub.msg.syncDone')),
         });
       }
     } catch (err) {
+      if (isPortSelectionCancelled(err)) {
+        setProgress(null);
+        return;
+      }
       setProgress({
         stage: 'error',
         percent: 0,
-        message: `${(err as Error).message}（若是第一次使用，請改點下方「首次完整刷機」）`,
+        message: own(failMessage(err, 'hub.err.syncHint', true)),
       });
     } finally {
       setBusy(false);
     }
   };
 
-  const handleFullFlash = async () => {
+  const handleFullFlash = async (anyDevice = false) => {
+    const port = await pickPort(anyDevice);
+    if (!port) return;
     triggerHaptic(15);
     setBusy(true);
     setDeviceTraceback(null);
+    setRawDetail(null);
     setLogs([]);
     try {
       await flashFullFirmwareOverUsb({
@@ -107,244 +167,273 @@ export const DeviceHubView: React.FC<DeviceHubViewProps> = ({
         mainPy,
         includeBaseFirmware: true,
         customSvgAssets: svgAssets,
+        media,
+        port,
         onProgress: setProgress,
         onTerminalLog: appendLog,
       });
     } catch (err) {
+      if (isPortSelectionCancelled(err)) {
+        setProgress(null);
+        return;
+      }
       setProgress({
         stage: 'error',
         percent: 0,
-        message: `${(err as Error).message}（小提醒：若無法自動連線，請按住裝置 BOOT 鍵再插線）`,
+        message: own(failMessage(err, 'hub.err.flashHint', true)),
       });
     } finally {
       setBusy(false);
     }
   };
+  const [showAllDevices, setShowAllDevices] = React.useState(false);
+
+  const envText =
+    caps.os === 'ios' ? t('hub.env.ios') : caps.os === 'android' ? t('hub.env.android') : t('hub.env.desktop');
+  const locale = getLocale();
+  const steps = [t('hub.w1'), t('hub.w2'), t('hub.w3'), t('hub.w4')];
 
   return (
-    <div className="app-scroll animate-app-in h-full px-3 py-4 sm:px-6 sm:py-5">
-      <div className="mx-auto max-w-4xl space-y-5 pb-4">
-        {/* 區塊 1：一鍵下載成品（最高能見度原生動作卡） */}
-        <section className="rounded-3xl border border-slate-200 bg-white p-4 shadow-xs sm:p-5">
-          <div className="mb-3">
-            <h2 className="text-lg font-black text-slate-900">💾 下載「{appName}」作品檔案</h2>
-            <p className="text-xs font-medium text-slate-500">所有檔案 100% 由這台裝置本機打包生成，無需上傳任何伺服器</p>
-          </div>
-          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-            <button
-              type="button"
-              disabled={busy || isExportingBin}
-              onClick={() => {
-                triggerHaptic(12);
-                onDownloadBin();
-              }}
-              data-testid="device-download-bin-btn"
-              className="flex items-center gap-3 rounded-2xl bg-emerald-600 p-3.5 text-left text-white shadow-sm transition hover:bg-emerald-500 disabled:opacity-60 active:scale-98"
-            >
-              <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-white/15">
-                <Package className="h-5 w-5" />
-              </div>
-              <div className="min-w-0">
-                <div className="text-sm font-black">{isExportingBin ? '打包中...' : '下載刷機檔 (.bin)'}</div>
-                <div className="text-[11px] text-emerald-100">含底座韌體＋多尺寸字庫</div>
-              </div>
-            </button>
+    <div className={embedded ? 'animate-app-in' : 'nx-root app-scroll animate-app-in h-full px-3 py-4 sm:px-6 sm:py-5'}>
+      <div className={embedded ? 'space-y-4' : 'mx-auto max-w-4xl space-y-5 pb-4'}>
+        <p className="flex items-center gap-2 text-[15px] font-bold text-nx-muted">
+          <Smartphone size={18} className="shrink-0 text-nx-purple" aria-hidden="true" />
+          {t('hub.env', { env: envText })}
+        </p>
 
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => {
-                triggerHaptic(12);
-                onDownloadPy();
-              }}
-              data-testid="device-download-py-btn"
-              className="flex items-center gap-3 rounded-2xl border border-indigo-200 bg-indigo-50 p-3.5 text-left text-indigo-950 transition hover:bg-indigo-100 disabled:opacity-60 active:scale-98"
-            >
-              <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-indigo-600 text-white">
-                <FileCode2 className="h-5 w-5" />
-              </div>
-              <div className="min-w-0">
-                <div className="text-sm font-black">下載單檔 (.py)</div>
-                <div className="text-[11px] text-indigo-700">內嵌中文點陣，Wi-Fi 傳檔用</div>
-              </div>
-            </button>
-
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => {
-                triggerHaptic(12);
-                onExportJson();
-              }}
-              className="flex items-center gap-3 rounded-2xl border border-amber-200 bg-amber-50 p-3.5 text-left text-amber-950 transition hover:bg-amber-100 disabled:opacity-60 active:scale-98"
-            >
-              <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-amber-500 text-white">
-                <FileJson className="h-5 w-5" />
-              </div>
-              <div className="min-w-0">
-                <div className="text-sm font-black">備份專案 (.json)</div>
-                <div className="text-[11px] text-amber-800">換手機或電腦也能繼續改</div>
-              </div>
-            </button>
-          </div>
-        </section>
-
-        {/* 區塊 2：USB 直刷與手機無線熱點燒錄 */}
-        <section className="space-y-3 rounded-3xl border border-slate-200 bg-white p-4 shadow-xs sm:p-5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h2 className="text-lg font-black text-slate-900">🚀 傳送到 AI Passport 實體機</h2>
-              <p className="text-xs font-medium text-slate-500">
-                偵測環境：
-                {caps.os === 'ios'
-                  ? 'iPhone / iPad（建議使用無線熱點傳檔）'
-                  : caps.os === 'android'
-                    ? 'Android 手機／平板'
-                    : '桌面型應用程式（支援 USB 有線直刷）'}
-              </p>
-            </div>
-          </div>
-
-          {progress && (
-            <div
-              className={`rounded-2xl border p-4 ${
-                progress.stage === 'error'
-                  ? 'border-rose-200 bg-rose-50 text-rose-900'
-                  : progress.stage === 'done'
-                    ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
-                    : 'border-indigo-200 bg-indigo-50 text-indigo-900'
-              }`}
-            >
-              <div className="flex items-center gap-2 text-sm font-black">
-                {progress.stage === 'error' ? (
-                  <AlertTriangle className="h-5 w-5 text-rose-600" />
-                ) : progress.stage === 'done' ? (
-                  <CheckCircle2 className="h-5 w-5 text-emerald-600" />
-                ) : (
-                  <Loader2 className="h-5 w-5 animate-spin text-indigo-600" />
-                )}
-                <span>{progress.message}</span>
-              </div>
-              {progress.percent > 0 && progress.stage !== 'done' && progress.stage !== 'error' && (
-                <div className="mt-2.5 h-2.5 w-full overflow-hidden rounded-full bg-white/80">
-                  <div
-                    className="h-full bg-gradient-to-r from-indigo-500 to-pink-500 transition-all duration-300"
-                    style={{ width: `${progress.percent}%` }}
-                  />
-                </div>
-              )}
-              {busy && (
-                <p className="mt-2 text-xs font-bold text-amber-700">⚠️ 傳輸進行中，請勿拔除 USB 傳輸線或關閉 App！</p>
-              )}
-              {deviceTraceback && (
-                <button
-                  type="button"
-                  onClick={() => onDeviceTracebackFix(deviceTraceback)}
-                  className="mt-3 flex min-h-11 w-full items-center justify-center gap-2 rounded-xl bg-amber-400 px-4 py-2 text-sm font-black text-slate-950 hover:bg-amber-300"
-                >
-                  <Wrench className="h-4 w-4" />
-                  抓到實機錯誤了！一鍵讓 AI 修好它
-                </button>
-              )}
-            </div>
-          )}
-
-          {caps.canUsbFlash && (
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <button
-                type="button"
-                disabled={busy}
-                onClick={handleRawReplSync}
-                className="flex flex-col items-start rounded-2xl border-2 border-indigo-300 bg-indigo-50/70 p-4 text-left transition hover:bg-indigo-100 disabled:opacity-50 active:scale-98"
-              >
-                <div className="mb-1.5 flex items-center gap-2 text-sm font-black text-indigo-800">
-                  <Zap className="h-4 w-4 text-amber-500" />
-                  ⚡ USB 1 秒極速同步
-                </div>
-                <p className="text-xs leading-relaxed text-indigo-900/80">
-                  適合已安裝過本平台底座的 AI Passport！1 秒把目前作品傳進裝置並立即執行。
-                </p>
-              </button>
-
-              <button
-                type="button"
-                disabled={busy}
-                onClick={handleFullFlash}
-                className="flex flex-col items-start rounded-2xl border-2 border-slate-200 bg-slate-50/50 p-4 text-left transition hover:border-violet-300 hover:bg-violet-50/50 disabled:opacity-50 active:scale-98"
-              >
-                <div className="mb-1.5 flex items-center gap-2 text-sm font-black text-slate-900">
-                  <Flame className="h-4 w-4 text-orange-500" />
-                  <Usb className="h-4 w-4 text-slate-500" />
-                  首次完整刷機 / 救磚
-                </div>
-                <p className="text-xs leading-relaxed text-slate-600">
-                  第一次使用或系統損毀？合併官方 8MB MicroPython 底座與你的作品從 0x0 寫入！
-                </p>
-              </button>
-            </div>
-          )}
-
-          <div className="rounded-2xl border border-sky-200 bg-sky-50/70 p-4">
-            <div className="mb-2 flex items-center gap-2 text-sm font-black text-sky-900">
-              <Wifi className="h-4 w-4 text-sky-600" />
-              <Smartphone className="h-4 w-4 text-sky-600" />
-              iPad / iPhone / 手機無線熱點傳檔 3 步驟
-            </div>
-            <ol className="list-inside list-decimal space-y-1.5 text-xs leading-relaxed text-sky-900/90">
-              <li>點擊上方「下載單檔 (.py)」將程式碼與內嵌字型保存到手機或平板。</li>
-              <li>
-                開機時按住 AI Passport 的 <b>OK 鍵 2 秒</b>（或運作中長按 OK 3 秒），裝置會開啟 Wi-Fi 熱點{' '}
-                <code className="rounded bg-white px-1.5 py-0.5 font-bold">AI-Passport-XXXX</code>。
-              </li>
-              <li>
-                手機連上熱點後會自動彈出傳檔頁（或開啟{' '}
-                <code className="rounded bg-white px-1.5 py-0.5 font-bold">192.168.4.1</code>），選擇剛下載的 <b>.py</b> 檔 3 秒完成！
-              </li>
-            </ol>
-          </div>
-
-          {logs.length > 0 && (
-            <pre className="max-h-32 overflow-auto rounded-2xl bg-slate-950 p-3 font-mono text-[11px] text-slate-300">
-              {logs.join('\n')}
-            </pre>
-          )}
-        </section>
-
-        {/* 區塊 3：單機獨立 App (PWA) 安裝與離線快取狀態 */}
-        <section className="flex flex-wrap items-center justify-between gap-3 rounded-3xl border border-slate-200 bg-slate-900 p-4 text-white shadow-xs sm:p-5">
-          <div className="flex items-center gap-3">
-            <img src="./icons/icon-192.png" alt="App" className="h-12 w-12 rounded-2xl border border-slate-700" />
-            <div>
-              <div className="flex items-center gap-2 text-sm font-black">
-                <span>單機應用程式 (PWA) 狀態</span>
-                <span
-                  className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-extrabold ${
-                    isStandalone ? 'bg-emerald-500/20 text-emerald-300' : 'bg-sky-500/20 text-sky-300'
-                  }`}
-                >
-                  {isStandalone ? '✓ 單機運行中' : '可安裝為單機 App'}
-                </span>
-              </div>
-              <p className="mt-0.5 flex items-center gap-1.5 text-xs text-slate-300">
-                {!isOnline && <WifiOff className="h-3.5 w-3.5 text-amber-300" />}
-                <span>
-                  {isOnline
-                    ? '底座韌體、MicroPython 模擬器與字型編譯器皆可離線運作'
-                    : '目前無網路，仍可正常遊玩模擬器、編輯程式碼與匯出 .bin'}
-                </span>
-              </p>
-            </div>
-          </div>
-
-          <button
-            type="button"
-            onClick={onOpenInstall}
-            className="flex min-h-10 items-center gap-1.5 rounded-xl bg-white px-3.5 py-2 text-xs font-black text-slate-900 transition hover:bg-slate-100 active:scale-95"
+        {/* 進度與結果 */}
+        {progress && (
+          <div
+            role={progress.stage === 'error' ? 'alert' : 'status'}
+            className={cx(
+              'rounded-2xl border-2 border-nx-edge p-3.5 text-nx-ink',
+              progress.stage === 'error' ? 'bg-nx-coral' : progress.stage === 'done' ? 'bg-nx-mint' : 'bg-nx-violet'
+            )}
           >
-            <Download className="h-4 w-4 text-indigo-600" />
-            <span>{isStandalone ? '查看單機資訊' : '安裝到主畫面'}</span>
-          </button>
-        </section>
+            <div className="flex items-start gap-2 text-base font-black leading-snug">
+              {progress.stage === 'error' ? (
+                <AlertTriangle size={22} className="mt-0.5 shrink-0 text-nx-rose" aria-hidden="true" />
+              ) : progress.stage === 'done' ? (
+                <CheckCircle2 size={22} className="mt-0.5 shrink-0 text-nx-green" aria-hidden="true" />
+              ) : (
+                <Loader2 size={22} className="mt-0.5 shrink-0 animate-spin text-nx-purple" aria-hidden="true" />
+              )}
+              <span>{ownMessages.current.has(progress.message) ? progress.message : localizeFlashMessage(progress.stage, progress.message, locale)}</span>
+            </div>
+            {progress.percent > 0 && progress.stage !== 'done' && progress.stage !== 'error' && (
+              <div
+                role="progressbar"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={Math.round(progress.percent)}
+                className="mt-2.5 h-3 w-full overflow-hidden rounded-full bg-white"
+              >
+                <div className="nx-grad h-full transition-all duration-300" style={{ width: `${progress.percent}%` }} />
+              </div>
+            )}
+            {busy && (
+              <p className="mt-2 flex items-center gap-1.5 text-[15px] font-black text-nx-ember">
+                <AlertTriangle size={18} className="shrink-0" aria-hidden="true" />
+                {t('hub.keepCable')}
+              </p>
+            )}
+            {deviceTraceback && (
+              <GameButton
+                tone="yellow"
+                size="md"
+                fullWidth
+                className="mt-3"
+                onClick={() => onDeviceTracebackFix(deviceTraceback)}
+              >
+                <Wrench size={20} strokeWidth={2.5} aria-hidden="true" />
+                {t('hub.fixBtn')}
+              </GameButton>
+            )}
+            {rawDetail && (
+              <details className="mt-2">
+                <summary className="min-h-12 cursor-pointer py-3 text-[15px] font-black text-nx-muted">{t('boot.detail')}</summary>
+                <pre className="whitespace-pre-wrap break-words rounded-xl bg-nx-ink p-2.5 font-mono text-sm text-nx-panel">{rawDetail}</pre>
+              </details>
+            )}
+          </div>
+        )}
+
+        {/* 區塊 1：USB 直接裝進掌機（電腦／支援 Web Serial 的裝置） */}
+        {caps.canUsbFlash && (
+          <Card shadow="none" className="space-y-3 p-3.5">
+            <h3 className="flex items-center gap-2 text-lg font-black text-nx-ink">
+              <Glyph icon={Usb} hue="purple" tile size={22} />
+              {t('hub.usbTitle')}
+            </h3>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <GameButton
+                tone="purple"
+                size="md"
+                fullWidth
+                disabled={busy}
+                onClick={() => void handleRawReplSync(showAllDevices)}
+                className="!h-auto !items-start !justify-start !py-3 text-left"
+              >
+                <Zap size={24} strokeWidth={2.5} className="mt-0.5 shrink-0" aria-hidden="true" />
+                <span className="flex min-w-0 flex-col gap-0.5">
+                  <span>{t('hub.usbFast')}</span>
+                  <span className="text-[15px] font-bold leading-snug text-white/95">{t('hub.usbFastDesc')}</span>
+                </span>
+              </GameButton>
+
+              <GameButton
+                tone="white"
+                size="md"
+                fullWidth
+                disabled={busy}
+                onClick={() => void handleFullFlash(showAllDevices)}
+                className="!h-auto !items-start !justify-start !py-3 text-left"
+              >
+                <Flame size={24} strokeWidth={2.5} className="mt-0.5 shrink-0 text-nx-ember" aria-hidden="true" />
+                <span className="flex min-w-0 flex-col gap-0.5">
+                  <span>{t('hub.usbFull')}</span>
+                  <span className="text-[15px] font-bold leading-snug text-nx-muted">{t('hub.usbFullDesc')}</span>
+                </span>
+              </GameButton>
+            </div>
+            <label className="flex min-h-12 cursor-pointer items-center gap-3 rounded-2xl bg-nx-panel px-3 py-2 text-[15px] font-bold text-nx-ink">
+              <input
+                type="checkbox"
+                checked={showAllDevices}
+                onChange={(e) => setShowAllDevices(e.target.checked)}
+                className="h-6 w-6 shrink-0 accent-nx-purple"
+              />
+              {t('hub.allDevices')}
+            </label>
+          </Card>
+        )}
+
+        {/* 區塊 2：Wi-Fi 傳檔（iPad／iPhone／手機）；.py 下載放在第 1 步 */}
+        <Card shadow="none" className="space-y-3 p-3.5">
+          <h3 className="flex items-center gap-2 text-lg font-black text-nx-ink">
+            <Glyph icon={Wifi} hue="blue" tile size={22} />
+            {t('hub.wifiTitle')}
+          </h3>
+
+          <GameButton
+            tone={caps.canUsbFlash ? 'white' : 'purple'}
+            size="md"
+            fullWidth
+            disabled={busy}
+            onClick={() => {
+              triggerHaptic(12);
+              onDownloadPy();
+            }}
+            data-testid="device-download-py-btn"
+            className="!h-auto !justify-start !py-3 text-left"
+          >
+            <FileCode2 size={24} strokeWidth={2.5} className={cx('shrink-0', caps.canUsbFlash && 'text-nx-purple')} aria-hidden="true" />
+            <span className="flex min-w-0 flex-col gap-0.5">
+              <span>{t('hub.dlPy')}</span>
+              <span className={cx('text-[15px] font-bold leading-snug', caps.canUsbFlash ? 'text-nx-muted' : 'text-white/95')}>
+                {t('hub.dlPySub')}
+              </span>
+            </span>
+          </GameButton>
+
+          <ol className="flex flex-col gap-2">
+            {steps.map((text, i) => (
+              <li key={i} className="flex items-start gap-3 rounded-2xl bg-nx-tint p-3">
+                <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-nx-blue text-base font-black text-white">
+                  {i + 1}
+                </span>
+                <div className="min-w-0 flex-1 text-base font-bold leading-relaxed text-nx-ink">
+                  <p>{text}</p>
+                  {i === 1 && (
+                    <code className="mt-1 inline-block rounded-lg bg-white px-2 py-0.5 text-[15px] font-black text-nx-purple-deep">
+                      AI-Passport-XXXX
+                    </code>
+                  )}
+                  {i === 3 && (
+                    <code className="mt-1 inline-block rounded-lg bg-white px-2 py-0.5 text-[15px] font-black text-nx-purple-deep">
+                      http://192.168.4.1
+                    </code>
+                  )}
+                </div>
+              </li>
+            ))}
+          </ol>
+          <p className="text-[15px] font-bold leading-snug text-nx-muted">{t('hub.pairNote')}</p>
+        </Card>
+
+        {logs.length > 0 && (
+          <pre
+            aria-label={t('hub.log')}
+            className="max-h-32 overflow-auto rounded-2xl bg-nx-ink p-3 font-mono text-sm text-nx-panel"
+          >
+            {logs.join('\n')}
+          </pre>
+        )}
+
+        {/* 區塊 3：家長專用（.bin／.json 下載與單機 App 狀態） */}
+        {showParentDownloads && (
+          <Card shadow="none" className="space-y-3 p-3.5">
+            <h3 className="text-lg font-black text-nx-ink">{t('hub.parentTitle')}</h3>
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+              <GameButton
+                tone="white"
+                size="md"
+                fullWidth
+                disabled={busy || isExportingBin}
+                onClick={() => {
+                  triggerHaptic(12);
+                  onDownloadBin();
+                }}
+                data-testid="device-download-bin-btn"
+                className="!h-auto !justify-start !py-3 text-left"
+              >
+                <Package size={24} strokeWidth={2.5} className="shrink-0 text-nx-green" aria-hidden="true" />
+                <span className="flex min-w-0 flex-col gap-0.5">
+                  <span>{isExportingBin ? t('parent.binBusy') : t('parent.bin')}</span>
+                  <span className="text-[15px] font-bold leading-snug text-nx-muted">{t('parent.binSub')}</span>
+                </span>
+              </GameButton>
+              <GameButton
+                tone="white"
+                size="md"
+                fullWidth
+                disabled={busy}
+                onClick={() => {
+                  triggerHaptic(12);
+                  onExportJson();
+                }}
+                className="!h-auto !justify-start !py-3 text-left"
+              >
+                <FileJson size={24} strokeWidth={2.5} className="shrink-0 text-nx-gold" aria-hidden="true" />
+                <span className="flex min-w-0 flex-col gap-0.5">
+                  <span>{t('parent.json')}</span>
+                  <span className="text-[15px] font-bold leading-snug text-nx-muted">{t('parent.jsonSub')}</span>
+                </span>
+              </GameButton>
+            </div>
+            <p className="text-[15px] font-bold text-nx-muted">{t('hub.localNote')}</p>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl bg-nx-panel p-3">
+              <div className="flex min-w-0 items-center gap-3">
+                <img src="./icons/icon-192.png" alt="" className="h-12 w-12 shrink-0 rounded-2xl border-2 border-nx-edge" />
+                <div className="min-w-0">
+                  <p className="text-base font-black text-nx-ink">{t('hub.pwa.title')}</p>
+                  <p className="text-[15px] font-black text-nx-purple-deep">
+                    {isStandalone ? t('hub.pwa.running') : t('hub.pwa.canInstall')}
+                  </p>
+                  <p className="mt-0.5 flex items-center gap-1.5 text-sm font-bold text-nx-muted">
+                    {!isOnline && <WifiOff size={16} className="shrink-0 text-nx-ember" aria-hidden="true" />}
+                    <span>{isOnline ? t('hub.pwa.online') : t('hub.pwa.offline')}</span>
+                  </p>
+                </div>
+              </div>
+              <GameButton tone="white" size="sm" onClick={onOpenInstall}>
+                <Download size={18} strokeWidth={2.5} className="text-nx-purple" aria-hidden="true" />
+                {isStandalone ? t('hub.pwa.info') : t('hub.pwa.install')}
+              </GameButton>
+            </div>
+          </Card>
+        )}
       </div>
     </div>
   );

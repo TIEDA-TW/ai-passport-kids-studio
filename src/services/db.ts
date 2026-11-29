@@ -21,34 +21,109 @@ interface PassportDbSchema extends DBSchema {
 }
 
 const DB_NAME = 'ai-passport-kids-db';
+// 升版規則：DB_VERSION 加 1，並在 upgrade() 依 oldVersion 補上「從上一版遷移到新版」的區塊（不可修改既有區塊）
 const DB_VERSION = 1;
 
 let dbPromise: Promise<IDBPDatabase<PassportDbSchema>> | null = null;
+let dbInstance: IDBPDatabase<PassportDbSchema> | null = null;
+
+/** 資料庫事件通知（例如另一個分頁開著舊版本而無法升級），供 UI 顯示提示 */
+export type DbEvent = 'blocked' | 'blocking' | 'terminated';
+let dbEventListener: ((event: DbEvent) => void) | null = null;
+
+export function setDbEventListener(listener: ((event: DbEvent) => void) | null): void {
+  dbEventListener = listener;
+}
+
+function emitDbEvent(event: DbEvent): void {
+  try {
+    dbEventListener?.(event);
+  } catch {
+    // 監聽器錯誤不影響資料庫
+  }
+}
 
 export function resetDbConnectionForTest(): void {
+  try {
+    dbInstance?.close();
+  } catch {
+    // ignore
+  }
+  dbInstance = null;
   dbPromise = null;
 }
 
 async function getDb(): Promise<IDBPDatabase<PassportDbSchema>> {
   if (!dbPromise) {
-    dbPromise = openDB<PassportDbSchema>(DB_NAME, DB_VERSION, {
-      upgrade(db) {
-        if (!db.objectStoreNames.contains('projects')) {
-          const store = db.createObjectStore('projects', { keyPath: 'id' });
-          store.createIndex('by-updated', 'updatedAt');
+    const opening = openDB<PassportDbSchema>(DB_NAME, DB_VERSION, {
+      upgrade(db, oldVersion) {
+        // v0 → v1：初始結構
+        if (oldVersion < 1) {
+          if (!db.objectStoreNames.contains('projects')) {
+            const store = db.createObjectStore('projects', { keyPath: 'id' });
+            store.createIndex('by-updated', 'updatedAt');
+          }
+          if (!db.objectStoreNames.contains('versions')) {
+            const store = db.createObjectStore('versions', { keyPath: 'id' });
+            store.createIndex('by-project', 'projectId');
+            store.createIndex('by-created', 'createdAt');
+          }
+          if (!db.objectStoreNames.contains('settings')) {
+            db.createObjectStore('settings');
+          }
         }
-        if (!db.objectStoreNames.contains('versions')) {
-          const store = db.createObjectStore('versions', { keyPath: 'id' });
-          store.createIndex('by-project', 'projectId');
-          store.createIndex('by-created', 'createdAt');
-        }
-        if (!db.objectStoreNames.contains('settings')) {
-          db.createObjectStore('settings');
+        // 未來：if (oldVersion < 2) { ... }
+      },
+      blocked() {
+        // 其他分頁仍開著舊版本連線，升級被擋住
+        emitDbEvent('blocked');
+      },
+      blocking() {
+        // 其他分頁要升級：主動關閉連線讓對方升級，下次存取時自動重新開啟
+        emitDbEvent('blocking');
+        const inst = dbInstance;
+        dbInstance = null;
+        dbPromise = null;
+        try {
+          inst?.close();
+        } catch {
+          // ignore
         }
       },
+      terminated() {
+        // 瀏覽器異常關閉連線（例如儲存空間被清除）：下次存取重新開啟
+        emitDbEvent('terminated');
+        dbInstance = null;
+        dbPromise = null;
+      },
     });
+    dbPromise = opening;
+    opening.then(
+      (db) => {
+        if (dbPromise === opening) dbInstance = db;
+      },
+      () => {
+        // 開啟失敗時不可快取被拒絕的 promise，下次呼叫會重新嘗試
+        if (dbPromise === opening) dbPromise = null;
+      }
+    );
   }
   return dbPromise;
+}
+
+/**
+ * 請求瀏覽器把本站儲存標記為「持久」，降低空間不足時作品被自動清除的機會。
+ * 由呼叫端決定時機（建議在使用者第一次儲存作品後呼叫）。回傳是否已為持久儲存。
+ */
+export async function requestPersistentStorage(): Promise<boolean> {
+  try {
+    if (typeof navigator === 'undefined' || !navigator.storage) return false;
+    if (typeof navigator.storage.persisted === 'function' && (await navigator.storage.persisted())) return true;
+    if (typeof navigator.storage.persist === 'function') return await navigator.storage.persist();
+  } catch {
+    // ignore
+  }
+  return false;
 }
 
 export function generateId(prefix = 'id'): string {
@@ -144,17 +219,23 @@ export async function addVersionToProject(params: {
   thumbnailDataUrl?: string;
 }): Promise<{ project: Project; version: AppVersion }> {
   const db = await getDb();
-  const project = await db.get('projects', params.projectId);
+  const now = Date.now();
+  // 在同一個 readwrite 交易內讀取最大版本號並寫入，避免同時兩次儲存得到重複的版本編號
+  const tx = db.transaction(['projects', 'versions'], 'readwrite');
+  const projectStore = tx.objectStore('projects');
+  const versionStore = tx.objectStore('versions');
+  const project = await projectStore.get(params.projectId);
   if (!project) {
+    tx.abort();
+    await tx.done.catch(() => undefined);
     throw new Error('找不到指定的作品專案');
   }
-  const existing = await listVersions(params.projectId);
-  const nextNumber = existing.length > 0 ? existing[existing.length - 1].versionNumber + 1 : 1;
-  const now = Date.now();
+  const existing = await versionStore.index('by-project').getAll(params.projectId);
+  const maxNumber = existing.reduce((m, v) => Math.max(m, v.versionNumber || 0), 0);
   const version: AppVersion = {
     id: generateId('ver'),
     projectId: params.projectId,
-    versionNumber: nextNumber,
+    versionNumber: maxNumber + 1,
     summary: params.summary,
     promptUsed: params.promptUsed,
     code: params.code,
@@ -171,9 +252,8 @@ export async function addVersionToProject(params: {
     updatedAt: now,
   };
 
-  const tx = db.transaction(['projects', 'versions'], 'readwrite');
-  await tx.objectStore('versions').put(version);
-  await tx.objectStore('projects').put(updatedProject);
+  await versionStore.put(version);
+  await projectStore.put(updatedProject);
   await tx.done;
 
   return { project: updatedProject, version };
@@ -217,10 +297,11 @@ export async function updateVersionThumbnail(versionId: string, thumbnailDataUrl
 
 export async function deleteProject(projectId: string): Promise<void> {
   const db = await getDb();
-  const versions = await listVersions(projectId);
   const tx = db.transaction(['projects', 'versions'], 'readwrite');
-  for (const v of versions) {
-    await tx.objectStore('versions').delete(v.id);
+  // 在同一交易內取得版本鍵值並刪除，避免與同時新增的版本互相競爭而留下孤兒版本
+  const versionKeys = await tx.objectStore('versions').index('by-project').getAllKeys(projectId);
+  for (const key of versionKeys) {
+    await tx.objectStore('versions').delete(key);
   }
   await tx.objectStore('projects').delete(projectId);
   await tx.done;

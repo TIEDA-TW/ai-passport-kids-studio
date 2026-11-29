@@ -1,6 +1,12 @@
 import React from 'react';
-import { CheckCircle2, Download, PlusSquare, Share, Smartphone, WifiOff, X } from 'lucide-react';
+import { CheckCircle2, Download, PlusSquare, Share, Smartphone, WifiOff } from 'lucide-react';
 import { triggerHaptic } from '../hooks/usePwaInstall';
+import { Sheet } from '../ui-next/ds/Dialog';
+import { GameButton } from '../ui-next/ds/GameButton';
+import { Glyph } from '../ui-next/ds/Glyph';
+import { NoticeBox } from '../ui-next/ds/Surface';
+import { t, useLocale } from '../ui-next/i18n/locale';
+import type { NxHue } from '../ui-next/tokens';
 
 interface InstallAppSheetProps {
   isOpen: boolean;
@@ -19,6 +25,7 @@ export const InstallAppSheet: React.FC<InstallAppSheetProps> = ({
   isIosSafari,
   onPromptInstall,
 }) => {
+  useLocale(); // 語言改變時重新渲染（舊介面也能跟著切換）
   const [installing, setInstalling] = React.useState(false);
 
   if (!isOpen) return null;
@@ -36,95 +43,56 @@ export const InstallAppSheet: React.FC<InstallAppSheetProps> = ({
     }
   };
 
+  const iosSteps: Array<{ icon: typeof Share; hue: NxHue; text: string }> = [
+    { icon: Share, hue: 'blue', text: t('inst.ios1') },
+    { icon: PlusSquare, hue: 'purple', text: t('inst.ios2') },
+    { icon: Smartphone, hue: 'green', text: t('inst.ios3') },
+  ];
+
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-end justify-center bg-slate-950/60 backdrop-blur-xs sm:items-center sm:p-4"
-      onClick={onClose}
-    >
-      <div
-        className="animate-sheet-up pb-safe flex w-full max-w-md flex-col overflow-hidden rounded-t-3xl bg-white shadow-2xl sm:rounded-3xl"
-        onClick={(e) => e.stopPropagation()}
-      >
-        {/* 手機端底部抽屜拖曳指示條 */}
-        <div className="flex justify-center pt-2.5 sm:hidden">
-          <div className="h-1.5 w-10 rounded-full bg-slate-300" />
+    <div className="nx-root" style={{ display: 'contents' }}>
+      <Sheet open={isOpen} title={t('inst.title')} onClose={onClose}>
+        <div className="flex items-center gap-3">
+          <img src="./icons/icon-192.png" alt="" className="h-14 w-14 shrink-0 rounded-2xl border-2 border-nx-edge" />
+          <p className="text-base font-bold leading-snug text-nx-muted">{t('inst.sub')}</p>
         </div>
 
-        <div className="flex items-center justify-between border-b border-slate-100 px-5 py-4">
-          <div className="flex items-center gap-3">
-            <img src="./icons/icon-192.png" alt="Passport工坊" className="h-11 w-11 rounded-2xl shadow-sm" />
-            <div>
-              <h2 className="text-base font-black text-slate-900">安裝為單機獨立 App</h2>
-              <p className="text-xs text-slate-500">無網址列全螢幕、離線也能試玩與打包</p>
-            </div>
+        {isStandalone ? (
+          <NoticeBox tone="success" icon={<CheckCircle2 size={24} className="shrink-0 text-nx-green" aria-hidden="true" />}>
+            <p className="text-lg font-black">{t('inst.already')}</p>
+            <p className="mt-1 text-base font-bold">{t('inst.alreadySub')}</p>
+          </NoticeBox>
+        ) : canNativePrompt ? (
+          <div className="flex flex-col gap-3">
+            <GameButton tone="grad" size="lg" fullWidth disabled={installing} onClick={() => void handleInstall()}>
+              <Download size={24} strokeWidth={2.5} aria-hidden="true" />
+              {installing ? t('inst.installing') : t('inst.installNow')}
+            </GameButton>
+            <NoticeBox tone="info">{t('inst.benefit')}</NoticeBox>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="flex h-9 w-9 items-center justify-center rounded-full bg-slate-100 text-slate-500 hover:bg-slate-200"
-            aria-label="關閉安裝引導"
-          >
-            <X className="h-4 w-4" />
-          </button>
-        </div>
-
-        <div className="space-y-4 p-5">
-          {isStandalone ? (
-            <div className="rounded-2xl border border-emerald-200 bg-emerald-50 p-4 text-emerald-900">
-              <div className="flex items-center gap-2 text-sm font-black">
-                <CheckCircle2 className="h-5 w-5 text-emerald-600" />
-                <span>已經在單機 App 模式執行中！</span>
+        ) : isIosSafari ? (
+          <div className="flex flex-col gap-2.5">
+            <h3 className="text-lg font-black text-nx-ink">{t('inst.iosTitle')}</h3>
+            {iosSteps.map((s, i) => (
+              <div key={i} className="flex min-h-16 items-center gap-3 rounded-2xl border-2 border-nx-edge bg-white p-3">
+                <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-nx-purple text-base font-black text-white">{i + 1}</span>
+                <Glyph icon={s.icon} hue={s.hue} tile size={22} />
+                <span className="min-w-0 flex-1 text-base font-black leading-snug text-nx-ink">{s.text}</span>
               </div>
-              <p className="mt-1.5 text-xs leading-relaxed text-emerald-800">
-                MicroPython 模擬器與 8MB ESP32-C3 底座韌體皆已快取於本機，即使沒有網路也能隨時試玩、改程式與輸出 .bin / .py。
-              </p>
-            </div>
-          ) : canNativePrompt ? (
-            <div className="space-y-3">
-              <div className="rounded-2xl bg-indigo-50 p-3.5 text-xs leading-relaxed text-indigo-900">
-                ✨ 安裝後會在手機桌面或電腦應用程式選單建立專屬圖示，點開就是純淨單機視窗，不會顯示瀏覽器分頁與網址列。
-              </div>
-              <button
-                type="button"
-                disabled={installing}
-                onClick={() => void handleInstall()}
-                className="flex min-h-12 w-full items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-indigo-600 to-violet-600 px-4 py-3 text-sm font-black text-white shadow-lg shadow-indigo-200 transition active:scale-98"
-              >
-                <Download className="h-4 w-4" />
-                <span>{installing ? '正在安裝...' : '立即安裝到這台裝置'}</span>
-              </button>
-            </div>
-          ) : isIosSafari ? (
-            <div className="space-y-2.5 rounded-2xl border border-sky-200 bg-sky-50/70 p-4 text-xs text-sky-950">
-              <div className="font-black text-sky-900">📱 iPhone / iPad Safari 安裝 3 步驟</div>
-              <div className="flex items-center gap-2.5 rounded-xl bg-white p-2.5">
-                <Share className="h-4 w-4 shrink-0 text-sky-600" />
-                <span>1. 點擊瀏覽器工具列的「分享」按鈕</span>
-              </div>
-              <div className="flex items-center gap-2.5 rounded-xl bg-white p-2.5">
-                <PlusSquare className="h-4 w-4 shrink-0 text-indigo-600" />
-                <span>2. 向下滑動選擇「加入主畫面」</span>
-              </div>
-              <div className="flex items-center gap-2.5 rounded-xl bg-white p-2.5">
-                <Smartphone className="h-4 w-4 shrink-0 text-emerald-600" />
-                <span>3. 點右上角「新增」，即完成單機 App 安裝！</span>
-              </div>
-            </div>
-          ) : (
-            <div className="space-y-2.5 rounded-2xl border border-slate-200 bg-slate-50 p-4 text-xs leading-relaxed text-slate-700">
-              <div className="font-black text-slate-900">💻 瀏覽器單機安裝方式</div>
-              <p>
-                點擊網址列右側的「安裝圖示（⊕）」或選單中的「將此網站安裝為應用程式」，即可變成獨立桌面／手機 App 執行！
-              </p>
-            </div>
-          )}
-
-          <div className="flex items-center gap-2 rounded-2xl bg-slate-50 px-3.5 py-2.5 text-[11px] font-bold text-slate-600">
-            <WifiOff className="h-4 w-4 shrink-0 text-indigo-500" />
-            <span>支援全離線運行模擬器與檔案打包（僅 AI 魔法生成需連網）</span>
+            ))}
           </div>
+        ) : (
+          <NoticeBox tone="info">
+            <p className="text-lg font-black">{t('inst.otherTitle')}</p>
+            <p className="mt-1 text-base font-bold leading-relaxed">{t('inst.otherBody')}</p>
+          </NoticeBox>
+        )}
+
+        <div className="flex items-center gap-2.5 rounded-2xl bg-nx-panel px-3.5 py-3 text-[15px] font-bold text-nx-ink">
+          <WifiOff size={22} className="shrink-0 text-nx-purple" aria-hidden="true" />
+          <span>{t('inst.offline')}</span>
         </div>
-      </div>
+      </Sheet>
     </div>
   );
 };

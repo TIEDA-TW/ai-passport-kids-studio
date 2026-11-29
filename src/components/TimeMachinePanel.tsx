@@ -1,6 +1,11 @@
 import React from 'react';
-import { History, RotateCcw } from 'lucide-react';
+import { Check, History, RotateCcw } from 'lucide-react';
 import { triggerHaptic } from '../hooks/usePwaInstall';
+import { GameButton } from '../ui-next/ds/GameButton';
+import { Glyph } from '../ui-next/ds/Glyph';
+import { Card } from '../ui-next/ds/Surface';
+import { LOCALE_META, t, useLocale } from '../ui-next/i18n/locale';
+import { cx } from '../ui-next/tokens';
 import type { AppVersion } from '../types/app';
 
 interface TimeMachinePanelProps {
@@ -9,73 +14,75 @@ interface TimeMachinePanelProps {
   onRestoreVersion: (versionId: string) => void;
 }
 
-// 作品時光機分頁面板（支援響應式網格呈現，每版含縮圖與一鍵還原）
+// 作品時光機：每版含縮圖與一鍵還原（新介面風格；文字走 ui-next 字串表）
 export const TimeMachinePanel: React.FC<TimeMachinePanelProps> = ({
   versions,
   currentVersionId,
   onRestoreVersion,
 }) => {
+  const [locale] = useLocale();
+  const htmlLang = LOCALE_META[locale].html;
   return (
     <div className="space-y-3">
-      <div className="flex items-center justify-between rounded-2xl border border-slate-200 bg-white px-4 py-3 shadow-2xs">
-        <div className="flex items-center gap-2">
-          <History className="h-5 w-5 text-indigo-600" />
-          <h3 className="text-sm font-black text-slate-900">⏳ 作品版本時光機</h3>
-        </div>
-        <span className="text-xs font-bold text-slate-500">共 {versions.length} 版（隨時可退回）</span>
+      <div className="flex items-center gap-3 rounded-2xl border-2 border-nx-edge bg-nx-tint px-3 py-2.5">
+        <Glyph icon={History} hue="blue" tile />
+        <p className="text-base font-black text-nx-ink">{t('tm.count', { n: versions.length })}</p>
       </div>
 
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
         {[...versions].reverse().map((v) => {
           const isCurrent = v.id === currentVersionId;
           return (
-            <div
+            <Card
               key={v.id}
-              className={`flex flex-col justify-between rounded-2xl border p-3.5 transition ${
-                isCurrent ? 'border-indigo-400 bg-indigo-50/80 shadow-xs' : 'border-slate-200 bg-white'
-              }`}
+              shadow="none"
+              className={cx('flex flex-col justify-between p-3', isCurrent && '!border-nx-purple !bg-nx-tint')}
             >
               <div>
-                <div className="mb-2 flex items-center justify-between">
+                <div className="mb-2 flex items-center justify-between gap-2">
                   <span
-                    className={`rounded-lg px-2 py-0.5 text-xs font-black ${
-                      isCurrent ? 'bg-indigo-600 text-white' : 'bg-slate-200 text-slate-700'
-                    }`}
+                    className={cx(
+                      'rounded-full px-3 py-1 text-sm font-black',
+                      isCurrent ? 'bg-nx-purple text-white' : 'bg-nx-violet text-nx-purple-deep'
+                    )}
                   >
-                    v{v.versionNumber}
+                    {t('tm.version', { n: v.versionNumber })}
                   </span>
-                  <span className="text-[11px] font-medium text-slate-400">
-                    {new Date(v.createdAt).toLocaleTimeString('zh-TW', { hour: '2-digit', minute: '2-digit' })}
+                  <span className="text-sm font-bold text-nx-muted">
+                    {new Date(v.createdAt).toLocaleTimeString(htmlLang, { hour: '2-digit', minute: '2-digit' })}
                   </span>
                 </div>
                 {v.thumbnailDataUrl && (
                   <img
                     src={v.thumbnailDataUrl}
-                    alt={`v${v.versionNumber} 畫面`}
-                    className="passport-pixelated mb-2.5 h-32 w-full rounded-xl border border-slate-200 bg-black object-contain"
+                    alt={t('tm.shotAlt', { n: v.versionNumber })}
+                    className="passport-pixelated mb-2.5 h-32 w-full rounded-xl border-2 border-nx-edge bg-nx-screen object-contain"
                   />
                 )}
-                <p className="line-clamp-2 text-xs font-semibold leading-relaxed text-slate-700">{v.summary}</p>
+                <p className="line-clamp-2 text-base font-bold leading-snug text-nx-ink">{v.summary}</p>
               </div>
 
               {isCurrent ? (
-                <div className="mt-3 rounded-xl bg-indigo-100 py-2 text-center text-xs font-black text-indigo-700">
-                  ✓ 目前使用這版
+                <div className="mt-3 flex min-h-12 items-center justify-center gap-1.5 rounded-2xl bg-nx-violet text-base font-black text-nx-purple-deep">
+                  <Check size={20} strokeWidth={3} aria-hidden="true" />
+                  {t('tm.current')}
                 </div>
               ) : (
-                <button
-                  type="button"
+                <GameButton
+                  tone="white"
+                  size="md"
+                  fullWidth
+                  className="mt-3"
                   onClick={() => {
                     triggerHaptic(12);
                     onRestoreVersion(v.id);
                   }}
-                  className="mt-3 flex min-h-10 w-full items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white py-1.5 text-xs font-black text-slate-700 hover:border-indigo-300 hover:text-indigo-700 active:scale-95"
                 >
-                  <RotateCcw className="h-3.5 w-3.5" />
-                  還原到 v{v.versionNumber}
-                </button>
+                  <RotateCcw size={20} strokeWidth={2.5} className="text-nx-blue" aria-hidden="true" />
+                  {t('tm.restore', { n: v.versionNumber })}
+                </GameButton>
               )}
-            </div>
+            </Card>
           );
         })}
       </div>

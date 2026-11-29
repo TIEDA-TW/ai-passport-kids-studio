@@ -1,4 +1,5 @@
 import type { CustomBgmTrack, GameSpecDraft } from '../types/app';
+import { bpmToStepMs, trackActiveNoteCount, trackToNotePairs } from './bgmTrack';
 
 // 進階 Spec 結構化提示詞設定與自彈音符背景音樂編碼服務
 
@@ -113,32 +114,16 @@ export function compileGameSpecToPrompt(spec: GameSpecDraft): {
   };
 }
 
-// 將 16 拍音符陣列壓縮並編碼成 MicroPython tuple 字面值 ((freq, beats), ...)
+// 將音樂工坊軌道（v1 16 格或 v2 多段＋長音）編碼成 MicroPython tuple 字面值 ((freq, beats), ...)
+// 註：平台現在以 mediaInjector 決定性注入音樂，此函式保留給提示詞摘要、除錯與舊呼叫端使用
 export function bgmTrackToPythonNotes(track: CustomBgmTrack): {
   notesLiteral: string;
   tempoMs: number;
   activeNoteCount: number;
 } {
-  const bpm = Math.max(60, Math.min(200, Math.round(track.tempoBpm || 120)));
-  // 每個 16 分格對應半拍 (8 分音符時長)
-  const tempoMs = Math.max(100, Math.min(450, Math.round(60000 / bpm / 2)));
-
-  const cleanSteps = (track.steps || []).map((v) =>
-    typeof v === 'number' && v > 0 ? Math.round(v) : 0
-  );
-  const activeNoteCount = cleanSteps.filter((f) => f > 0).length;
-
-  // 若後方全是休止符，仍保留完整 16 拍方便固定小節循環；並對連續休止符做 RLE 合併
-  const pairs: Array<[number, number]> = [];
-  for (let i = 0; i < cleanSteps.length; i++) {
-    const f = cleanSteps[i];
-    if (f === 0 && pairs.length > 0 && pairs[pairs.length - 1][0] === 0 && pairs[pairs.length - 1][1] < 4) {
-      pairs[pairs.length - 1][1] += 1;
-    } else {
-      pairs.push([f, 1]);
-    }
-  }
-
+  const tempoMs = bpmToStepMs(track.tempoBpm);
+  const activeNoteCount = trackActiveNoteCount(track);
+  const pairs = trackToNotePairs(track);
   const notesLiteral = `(${pairs.map(([f, b]) => `(${f}, ${b})`).join(', ')})`;
   return { notesLiteral, tempoMs, activeNoteCount };
 }

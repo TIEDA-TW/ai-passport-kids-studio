@@ -27,12 +27,13 @@ let frameTimer: ReturnType<typeof setInterval> | null = null;
 let firstFrameTimer: ReturnType<typeof setTimeout> | null = null;
 let cmdQueue: DrawCmd[] = [];
 let storageMap: Record<string, unknown> = {};
-let isMuted = false;
+let isMuted = false; // 介面靜音（模擬器喇叭按鈕）
+let gameMuted = false; // 遊戲程式呼叫 passport.audio.mute(True)
 let currentMicLevel = 0;
 let stderrBuf = '';
 
 // 與 firmware-base/passport_sdk.py 100% 同步的模擬器端 Python SDK 墊片
-const PASSPORT_SHIM_PY = `
+export const PASSPORT_SHIM_PY = `
 import json
 import time
 import _passport_host
@@ -578,18 +579,25 @@ class Display:
         px = self._resolve_font_px(size)
         self._emit(["text", txt, _to_int(x), _to_int(y), _to_color(color, WHITE), px, bg_val])
 
-    def text_center(self, text_str, y=0, color=WHITE, size=1, bg=None, **kw):
-        if size == 1:
-            if "scale" in kw:
-                size = kw["scale"]
-            elif "font_size" in kw:
-                size = kw["font_size"]
-        if bg is None and "bg_color" in kw:
-            bg = kw["bg_color"]
+    def text_center(self, text_str, *args, **kw):
+        # 標準寫法：text_center(text, y, color, size, bg)。
+        # 防呆：LLM 常寫成 text_center(text, cx, y, color, size=2)（多給一個中心 x），
+        # 若固定簽章會因 size 重複而 TypeError；這裡辨識後改以 cx 為中心置中。
+        a = list(args)
+        cx = None
+        if len(a) >= 3 and isinstance(a[2], int) and not (1 <= a[2] <= 8):
+            cx = a.pop(0)
+        elif len(a) == 2 and "color" in kw:
+            cx = a.pop(0)
+        y = a[0] if len(a) > 0 else kw.get("y", 0)
+        color = a[1] if len(a) > 1 else kw.get("color", WHITE)
+        size = a[2] if len(a) > 2 else kw.get("size", kw.get("scale", kw.get("font_size", 1)))
+        bg = a[3] if len(a) > 3 else kw.get("bg", kw.get("bg_color", None))
         if text_str is None:
             return
         w = self._measure_text(text_str, size)
-        x = max(0, (self.WIDTH - w) // 2)
+        mid = self.WIDTH // 2 if cx is None else _to_int(cx, self.WIDTH // 2)
+        x = max(0, min(self.WIDTH - w, mid - w // 2)) if w < self.WIDTH else 0
         self.text(text_str, x, y, color, size=size, bg=bg)
 
     def show(self):
@@ -606,9 +614,62 @@ _SFX_PRESETS = {
     "powerup": ("sweep", 440, 1180, 180),
 }
 
+_BGM_MAX_NOTES = 128
+_BGM_MAX_BEATS = 16
+_TAG_SFX = {"score": "coin", "start": "start", "gameover": "gameover"}
+
+def _flatten_notes(notes):
+    flat = []
+    if not isinstance(notes, (tuple, list)):
+        return flat
+    for item in notes:
+        if len(flat) >= _BGM_MAX_NOTES * 2:
+            break
+        if isinstance(item, (tuple, list)) and len(item) >= 2:
+            f = max(0, min(4000, _to_int(item[0], 0)))
+            b = max(1, min(_BGM_MAX_BEATS, _to_int(item[1], 1)))
+        else:
+            f = max(0, min(4000, _to_int(item, 0)))
+            b = 1
+        flat.append(f)
+        flat.append(b)
+    return flat
+
+def _flatten_flat(seq):
+    out = []
+    if not isinstance(seq, (tuple, list)):
+        return out
+    n = min(len(seq) // 2, _BGM_MAX_NOTES)
+    for i in range(n):
+        out.append(max(0, min(4000, _to_int(seq[i * 2], 0))))
+        out.append(max(1, min(_BGM_MAX_BEATS, _to_int(seq[i * 2 + 1], 1))))
+    return out
+
+# 與 firmware-base/passport_sdk.py Audio 公開 API 與平台注入語意一致；
+# 實際發聲由主執行緒 simulatorClient 以 Web Audio 排程（背景音樂位置也保存在主執行緒）
 class Audio:
+    def __init__(self):
+        self._muted = False
+        self._bgm = []
+        self._bgm_n = 0
+        self._bgm_tempo_ms = 220
+        self._bgm_loop = True
+        self._bgm_active = False
+        self._bgm_end = 0
+        self._bgm_left = 0
+        self._plat_lock = False
+        self._library = {}
+        self._clips = {}
+        self._sfx_clip = {}
+        self._clip_id = None
+        self._clip_t0 = 0
+        self._clip_end = 0
+
     def mute(self, value=True):
-        _passport_host.setMuted(bool(value))
+        self._muted = bool(value)
+        if self._muted:
+            self.stop_clip()
+        _passport_host.setMuted(self._muted)
 
     def beep(self, freq=880, ms=120, **kw):
         if "duration" in kw and ms == 120:
@@ -634,7 +695,12 @@ class Audio:
     def sfx(self, name):
         if not name:
             return
-        preset = _SFX_PRESETS.get(str(name).lower())
+        key = str(name).lower()
+        cid = self._sfx_clip.get(key)
+        if cid is not None:
+            self.play_clip(cid)
+            return
+        preset = _SFX_PRESETS.get(key)
         if not preset:
             return
         if preset[0] == "beep":
@@ -644,32 +710,162 @@ class Audio:
         elif preset[0] == "melody":
             self.play_melody(preset[1])
 
+    def _load_bgm(self, flat, tempo_ms, loop):
+        self._bgm = list(flat)
+        self._bgm_n = len(flat) // 2
+        self._bgm_tempo_ms = max(90, min(600, _to_int(tempo_ms, 220)))
+        self._bgm_loop = bool(loop)
+
+    def _total_ms(self):
+        beats = 0
+        for i in range(self._bgm_n):
+            beats += self._bgm[i * 2 + 1]
+        return beats * self._bgm_tempo_ms
+
+    def _send_bgm(self):
+        pairs = [[self._bgm[i * 2], self._bgm[i * 2 + 1]] for i in range(self._bgm_n)]
+        _passport_host.bgmStartJson(json.dumps(pairs), self._bgm_tempo_ms, self._bgm_loop)
+        self._bgm_active = True
+        self._bgm_left = self._total_ms()
+        self._bgm_end = time.ticks_add(time.ticks_ms(), self._bgm_left)
+
     def bgm_start(self, notes, tempo_ms=220, loop=True, **kw):
         if "tempo" in kw and tempo_ms == 220:
             tempo_ms = kw["tempo"]
-        if not isinstance(notes, (tuple, list)):
+        if self._plat_lock:
+            self.bgm_restart()
             return
-        parsed = []
-        for item in notes:
-            if len(parsed) >= 64:
-                break
-            if isinstance(item, (tuple, list)) and len(item) >= 2:
-                f = max(0, _to_int(item[0], 0))
-                b = max(1, min(8, _to_int(item[1], 1)))
-                parsed.append([f, b])
-            else:
-                f = max(0, _to_int(item, 0))
-                parsed.append([f, 1])
-        if not parsed:
+        flat = _flatten_notes(notes)
+        if not flat:
             return
-        t_ms = max(90, min(600, _to_int(tempo_ms, 220)))
-        _passport_host.bgmStartJson(json.dumps(parsed), t_ms, bool(loop))
+        self._load_bgm(flat, tempo_ms, loop)
+        self._send_bgm()
+
+    def bgm_library(self, melody_id, tempo_ms=None, loop=True):
+        if self._plat_lock:
+            self.bgm_restart()
+            return self._bgm_n > 0
+        entry = self._library.get(str(melody_id))
+        if not entry:
+            return False
+        self._load_bgm(entry[1], entry[0] if tempo_ms is None else tempo_ms, loop)
+        self._send_bgm()
+        return True
 
     def bgm_stop(self):
-        _passport_host.bgmStop()
+        if self._bgm_active and not self._bgm_loop:
+            self._bgm_left = max(0, time.ticks_diff(self._bgm_end, time.ticks_ms()))
+        self._bgm_active = False
+        _passport_host.bgmPause()
+
+    def bgm_pause(self):
+        self.bgm_stop()
+
+    def bgm_resume(self):
+        if self._bgm_n <= 0:
+            return
+        if not self._bgm_loop and self._bgm_left <= 0:
+            self._bgm_left = self._total_ms()
+        self._bgm_end = time.ticks_add(time.ticks_ms(), self._bgm_left)
+        self._bgm_active = True
+        _passport_host.bgmResume()
+
+    def bgm_restart(self):
+        if self._bgm_n <= 0:
+            return
+        self._send_bgm()
+
+    def bgm_playing(self):
+        if self._bgm_active and not self._bgm_loop and time.ticks_diff(time.ticks_ms(), self._bgm_end) >= 0:
+            self._bgm_active = False
+            self._bgm_left = 0
+        return bool(self._bgm_active)
+
+    def bgm_volume(self, level=60):
+        _passport_host.bgmVolume(max(0, min(100, _to_int(level, 60))))
+
+    def _resolve_clip(self, name):
+        s = str(name)
+        if s in self._clips:
+            return s
+        if s.isdigit() and ("snd_" + s) in self._clips:
+            return "snd_" + s
+        for cid in sorted(self._clips):
+            if self._clips[cid][2] == s:
+                return cid
+        return None
+
+    def play_clip(self, name="", **kw):
+        cid = self._resolve_clip(name)
+        if cid is None:
+            self.beep(660, 60)
+            return False
+        if self._muted:
+            return False
+        now = time.ticks_ms()
+        if self._clip_id == cid and self.clip_playing() and time.ticks_diff(now, self._clip_t0) < 250:
+            return True
+        dur = _to_int(self._clips[cid][1], 0) // 32
+        self._clip_id = cid
+        self._clip_t0 = now
+        self._clip_end = time.ticks_add(now, dur)
+        _passport_host.playClip(cid, dur)
+        return True
+
+    def stop_clip(self):
+        if self._clip_id is not None:
+            self._clip_id = None
+            _passport_host.stopClip()
+
+    def clip_playing(self):
+        if self._clip_id is None:
+            return False
+        if time.ticks_diff(time.ticks_ms(), self._clip_end) >= 0:
+            self._clip_id = None
+            return False
+        return True
+
+    def clip_ids(self):
+        return sorted(self._clips)
+
+    def _platform_setup(self, bgm=None, library=None, clips=None, autostart=None):
+        self.stop_clip()
+        self._library = dict(library) if library else {}
+        self._clips = dict(clips) if clips else {}
+        self._sfx_clip = {}
+        for cid in sorted(self._clips):
+            sfx_name = _TAG_SFX.get(self._clips[cid][2])
+            if sfx_name and sfx_name not in self._sfx_clip:
+                self._sfx_clip[sfx_name] = cid
+        was_lock = self._plat_lock
+        self._plat_lock = False
+        if bgm is None:
+            if was_lock:
+                self._bgm = []
+                self._bgm_n = 0
+                self.bgm_stop()
+            return
+        self._plat_lock = True
+        if bgm == "off":
+            self._bgm = []
+            self._bgm_n = 0
+            self.bgm_stop()
+        else:
+            self._load_bgm(_flatten_flat(bgm[2]), bgm[0], bgm[1])
+            self._send_bgm()
+        if autostart:
+            self.play_clip(autostart)
 
 class Mic:
+    def __init__(self):
+        self._last_post = time.ticks_add(time.ticks_ms(), -100000)
+
     def level(self):
+        # 與實機一致：麥克風使用期間背景音樂暫停（通知主執行緒，節流 150ms 一次）
+        now = time.ticks_ms()
+        if time.ticks_diff(now, self._last_post) > 150:
+            self._last_post = now
+            _passport_host.micUsed()
         return int(_passport_host.getMicLevel())
 
 class Storage:
@@ -715,6 +911,21 @@ def _dispatch_frame(dt_ms):
 def _dispatch_button(btn, ev):
     if _user_on_button is not None:
         _user_on_button(str(btn), str(ev))
+
+def _platform_setup(bgm=None, library=None, clips=None, autostart=None):
+    audio._platform_setup(bgm, library, clips, autostart)
+
+try:
+    import platform_media as _pm_media
+    _platform_setup(
+        getattr(_pm_media, "BGM", None),
+        getattr(_pm_media, "LIBRARY", None),
+        getattr(_pm_media, "CLIPS", None),
+        getattr(_pm_media, "AUTOSTART", None),
+    )
+    del _pm_media
+except ImportError:
+    pass
 `;
 
 function stopLoop(): void {
@@ -726,10 +937,41 @@ function stopLoop(): void {
     clearInterval(frameTimer);
     frameTimer = null;
   }
-  self.postMessage({ type: 'bgmStop' });
+  // 注意：這裡刻意不送 bgmStop（startLoop 也會呼叫 stopLoop，送了會取消頂層 bgm_start）
+}
+
+// ===== 訊息處理、記憶體上限與快轉（AI 管線工程師負責區塊）=====
+
+// 模擬器記憶體上限：@micropython/micropython-webassembly-pyscript 1.29 的 loadMicroPython({ heapsize })
+// 只是「初始」堆積，這個版本的 GC 會自動擴充（實測 heapsize=48K 時 gc.mem_free() 仍約 134 MB），
+// 無法用 heapsize 模擬實機。因此改用「軟上限」：頂層程式跑完、每次按鍵、以及每 20 幀做一次 gc.collect()
+// 後檢查 gc.mem_alloc()，超過上限就丟出 MemoryError（與實機錯誤類型一致）。
+// 預設值推估（需實機確認）：ESP32-C3 無 PSRAM，MicroPython 可用 GC 堆積約 160 KB；實機 SDK（passport_sdk.py
+// 編譯後）在 WASM 實測約佔 73 KB，模擬器墊片約佔 32 KB → 留給遊戲約 80 KB，模擬器上限 = 墊片 32 KB + 80 KB ≈ 112 KB。
+// 注意：實機的貼圖與字型表也佔 RAM、模擬器則在主執行緒繪製不佔 Python 堆積，因此實機實際更緊。
+export const DEFAULT_SIM_HEAP_LIMIT_BYTES = 112 * 1024;
+const MEM_CHECK_EVERY_FRAMES = 20;
+let heapLimitBytes = DEFAULT_SIM_HEAP_LIMIT_BYTES;
+let memBaseBytes = 0;
+let framesSinceMemCheck = 0;
+let suppressFlush = false;
+
+/** 以「使用者程式執行前」的 gc.mem_alloc() 為基準，量測墊片 + 遊戲新增的記憶體 */
+export function buildMemCheckPy(limitBytes: number, baseBytes = 0): string {
+  const limit = Math.max(16 * 1024, Math.floor(limitBytes));
+  return `import gc\ngc.collect()\nif gc.mem_alloc() - ${Math.floor(baseBytes)} > ${limit}:\n    raise MemoryError("memory allocation exceeds handheld limit (${Math.round(limit / 1024)} KB): " + str(gc.mem_alloc() - ${Math.floor(baseBytes)}))`;
+}
+
+function checkMemory(force = false): void {
+  if (!mp || heapLimitBytes <= 0) return;
+  framesSinceMemCheck++;
+  if (!force && framesSinceMemCheck < MEM_CHECK_EVERY_FRAMES) return;
+  framesSinceMemCheck = 0;
+  mp.runPython(buildMemCheckPy(heapLimitBytes, memBaseBytes));
 }
 
 function flushCmds(): void {
+  if (suppressFlush) return;
   if (cmdQueue.length > 0) {
     self.postMessage({ type: 'frame', cmds: cmdQueue });
     cmdQueue = [];
@@ -738,6 +980,7 @@ function flushCmds(): void {
 
 function reportError(err: unknown): void {
   stopLoop();
+  self.postMessage({ type: 'bgmStop' });
   const detail = stderrBuf.trim();
   const raw = err instanceof Error ? `${err.name}: ${err.message}\n${err.stack || ''}` : String(err);
   self.postMessage({ type: 'error', traceback: detail ? `${detail}\n${raw}` : raw });
@@ -771,24 +1014,28 @@ async function initMicroPython(baseUrl: string): Promise<void> {
     flush: () => {
       flushCmds();
     },
+    // ===== 音訊橋接（音訊工程師負責區塊）=====
+    // 遊戲程式自己呼叫 passport.audio.mute() → gameMuted，並通知主執行緒暫停背景音樂（與實機一致）
     setMuted: (val: boolean) => {
-      isMuted = Boolean(val);
+      gameMuted = Boolean(val);
+      self.postMessage({ type: 'gameMute', muted: gameMuted });
     },
     beep: (freq: number, ms: number) => {
-      if (!isMuted) {
+      if (!isMuted && !gameMuted) {
         self.postMessage({ type: 'beep', freq, ms, delay: 0 });
       }
     },
     beepDelayed: (freq: number, ms: number, delay: number) => {
-      if (!isMuted) {
+      if (!isMuted && !gameMuted) {
         self.postMessage({ type: 'beep', freq, ms, delay });
       }
     },
     sweep: (hzStart: number, hzEnd: number, ms: number) => {
-      if (!isMuted) {
+      if (!isMuted && !gameMuted) {
         self.postMessage({ type: 'sweep', hzStart, hzEnd, ms, delay: 0 });
       }
     },
+    // 背景音樂狀態一律轉送主執行緒（靜音由主執行緒判斷，取消靜音後才能接續播放）
     bgmStartJson: (notesJson: string, tempoMs: number, loop: boolean) => {
       self.postMessage({
         type: 'bgmStart',
@@ -800,7 +1047,31 @@ async function initMicroPython(baseUrl: string): Promise<void> {
     bgmStop: () => {
       self.postMessage({ type: 'bgmStop' });
     },
+    bgmPause: () => {
+      self.postMessage({ type: 'bgmPause' });
+    },
+    bgmResume: () => {
+      self.postMessage({ type: 'bgmResume' });
+    },
+    bgmVolume: (level: number) => {
+      self.postMessage({ type: 'bgmVolume', level });
+    },
+    playClip: (id: string, durMs: number) => {
+      if (!isMuted && !gameMuted) {
+        self.postMessage({ type: 'clip', id: String(id), durMs });
+      }
+    },
+    stopClip: () => {
+      self.postMessage({ type: 'clipStop' });
+    },
+    micUsed: () => {
+      self.postMessage({ type: 'micUsed' });
+    },
     getMicLevel: () => currentMicLevel,
+    // 記憶體軟上限的基準點（AI 管線工程師）：使用者程式執行前的 gc.mem_alloc()
+    setMemBase: (n: number) => {
+      memBaseBytes = Math.max(0, Number(n) || 0);
+    },
     storageGetJson: (key: string): string | null => {
       if (!Object.prototype.hasOwnProperty.call(storageMap, key)) return null;
       return JSON.stringify(storageMap[key]);
@@ -835,6 +1106,7 @@ async function initMicroPython(baseUrl: string): Promise<void> {
         try {
           mp.runPython(`import passport; passport._dispatch_frame(${dt})`);
           flushCmds();
+          checkMemory();
           self.postMessage({ type: 'heartbeat' });
         } catch (e) {
           reportError(e);
@@ -843,43 +1115,186 @@ async function initMicroPython(baseUrl: string): Promise<void> {
     },
   });
 
-  mp.FS.writeFile('/passport.py', PASSPORT_SHIM_PY);
   mp.runPython(`import sys\nif '/' not in sys.path:\n    sys.path.insert(0, '/')`);
+  lockDownWorkerSandbox();
 }
 
-self.onmessage = async (event: MessageEvent) => {
-  const msg = event.data as {
-    type: string;
-    baseUrl?: string;
-    code?: string;
-    storage?: Record<string, unknown>;
-    btn?: string;
-    ev?: string;
-    muted?: boolean;
-    level?: number;
-  };
-
+// 資安沙箱：MicroPython WASM 內建 js／jsffi 模組可取得 Worker 的 globalThis，
+// 使用者或 LLM 產生的程式若 import js 就能讀同源 IndexedDB（內含 API Key 密文與主金鑰）並以 fetch 外傳。
+// WASM 與墊片都已載入完成，之後 Worker 不再需要任何網路或儲存能力，因此在執行使用者程式前：
+// 1) 從 Worker 全域與其原型鏈移除網路／儲存 API；2) 把 js／jsffi 模組換成 None。
+// 與主執行緒的溝通只剩 postMessage（主執行緒只處理已知訊息型別）。
+// 參數只為了單元測試可傳入假的全域與 Node 版 MicroPython；Worker 內一律使用預設值（self 與目前的 mp），行為不變。
+export function lockDownWorkerSandbox(
+  scope: Record<string, unknown> = self as unknown as Record<string, unknown>,
+  runner: Pick<MpInstance, 'runPython'> | null = mp
+): void {
+  const blocked = [
+    'indexedDB',
+    'fetch',
+    'XMLHttpRequest',
+    'WebSocket',
+    'EventSource',
+    'caches',
+    'importScripts',
+    'BroadcastChannel',
+    'Worker',
+    'SharedWorker',
+    'WebTransport',
+    'RTCPeerConnection',
+  ];
+  for (const name of blocked) {
+    let proto: object | null = Object.getPrototypeOf(scope) as object | null;
+    while (proto && proto !== Object.prototype) {
+      try {
+        delete (proto as Record<string, unknown>)[name];
+      } catch {
+        // 某些環境的原型屬性不可刪除，改以下方的自有屬性遮蔽
+      }
+      proto = Object.getPrototypeOf(proto) as object | null;
+    }
+    try {
+      Object.defineProperty(scope, name, { value: undefined, writable: false, configurable: false });
+    } catch {
+      // 忽略無法重新定義的屬性
+    }
+  }
   try {
+    runner?.runPython(`import sys\nsys.modules['js'] = None\nsys.modules['jsffi'] = None\nsys.modules['_jsffi'] = None`);
+  } catch {
+    // 模組不存在時忽略
+  }
+  // 加強（AI 管線工程師）：只把 sys.modules 設成 None 擋不住 `del sys.modules['js']; import js`
+  // （實測可重新取得 js.globalThis，進而用 js.Function 執行任意 JS，例如動態 import() 連網）。
+  // 因此再把 builtins.__import__ 換成閉包守門函式：js／jsffi／_jsffi 一律 ImportError；原本的 __import__
+  // 只存在閉包內，使用者程式拿不回來（MicroPython 不提供 __closure__）。
+  try {
+    runner?.runPython(
+      `def _pp_make_import_guard():\n    import builtins\n    orig = builtins.__import__\n    blocked = ('js', 'jsffi', '_jsffi')\n    def guard(name, *args, **kwargs):\n        if str(name).split('.')[0] in blocked:\n            raise ImportError('module ' + str(name) + ' is disabled in the sandbox')\n        return orig(name, *args, **kwargs)\n    builtins.__import__ = guard\n_pp_make_import_guard()\ndel _pp_make_import_guard`
+    );
+  } catch {
+    // 不支援覆寫 __import__ 的建置：仍保有上方的全域 API 移除
+  }
+}
+
+// 平台媒體模組（背景音樂／旋律庫／錄音清單），由 mediaInjector 產生；未提供時寫入空設定
+export const DEFAULT_PLATFORM_MEDIA_PY = '# AI Passport platform media (none)\nBGM = None\nLIBRARY = {}\nCLIPS = {}\nAUTOSTART = None\n';
+
+function installShimModules(mediaPy?: string): void {
+  if (!mp) return;
+  mp.FS.writeFile('/passport.py', PASSPORT_SHIM_PY);
+  mp.FS.writeFile('/platform_media.py', mediaPy || DEFAULT_PLATFORM_MEDIA_PY);
+  mp.runPython(
+    `import sys\nif '/' not in sys.path:\n    sys.path.insert(0, '/')\nsys.modules.pop('passport', None)\nsys.modules.pop('platform_media', None)`
+  );
+}
+
+interface WorkerInboundMessage {
+  type: string;
+  baseUrl?: string;
+  code?: string;
+  storage?: Record<string, unknown>;
+  btn?: string;
+  ev?: string;
+  muted?: boolean;
+  level?: number;
+  mediaPy?: string;
+  /** run：模擬器記憶體軟上限（位元組；0 = 不限制） */
+  heapLimitBytes?: number;
+  /** tick：快轉幀數與每幀 dt */
+  frames?: number;
+  dtMs?: number;
+  /** tick：快轉途中依序送出的按鍵（frame = 第幾幀之前送出） */
+  buttons?: Array<{ frame: number; btn: string; ev: string }>;
+  requestId?: number;
+}
+
+// 快轉（離屏試玩用）：同步執行 N 幀並穿插按鍵，只把最後一幀的繪圖指令送回主執行緒，回報每幀最長耗時。
+// 注意：快轉不會推進 time.ticks_ms()，依真實時間計時的遊戲邏輯（倒數計時等）在快轉中不會前進。
+function fastForward(msg: WorkerInboundMessage): void {
+  const frames = Math.max(0, Math.min(2000, Math.floor(msg.frames ?? 0)));
+  const dt = Math.max(1, Math.min(200, Math.floor(msg.dtMs ?? 50)));
+  const buttons = (msg.buttons || []).slice().sort((a, b) => a.frame - b.frame);
+  let maxFrameMs = 0;
+  let ran = 0;
+  let bi = 0;
+  const started = performance.now();
+  if (!mp || frameTimer === null) {
+    self.postMessage({ type: 'tickDone', requestId: msg.requestId, frames: 0, maxFrameMs: 0, totalMs: 0, loopActive: false });
+    return;
+  }
+  suppressFlush = true;
+  try {
+    for (let i = 0; i < frames; i++) {
+      while (bi < buttons.length && buttons[bi].frame <= i) {
+        const b = buttons[bi++];
+        mp.runPython(`import passport; passport._dispatch_button(${JSON.stringify(String(b.btn))}, ${JSON.stringify(String(b.ev))})`);
+      }
+      cmdQueue = [];
+      const t0 = performance.now();
+      mp.runPython(`import passport; passport._dispatch_frame(${dt})`);
+      const cost = performance.now() - t0;
+      if (cost > maxFrameMs) maxFrameMs = cost;
+      ran++;
+      checkMemory();
+      if (frameTimer === null) break; // 遊戲程式出錯或停止
+    }
+  } finally {
+    suppressFlush = false;
+  }
+  flushCmds();
+  self.postMessage({
+    type: 'tickDone',
+    requestId: msg.requestId,
+    frames: ran,
+    maxFrameMs: Math.round(maxFrameMs * 10) / 10,
+    totalMs: Math.round(performance.now() - started),
+    loopActive: frameTimer !== null,
+  });
+  self.postMessage({ type: 'heartbeat' });
+}
+
+// 訊息以 promise 佇列序列化：run 還在 await 載入 WASM 時送來的 button／tick 會排隊等 run 完成，
+// 不會因為 mp 還是 null 而被靜默丟棄。
+let messageChain: Promise<void> = Promise.resolve();
+
+self.onmessage = (event: MessageEvent) => {
+  const msg = event.data as WorkerInboundMessage;
+  messageChain = messageChain.then(() => handleWorkerMessage(msg)).catch(() => undefined);
+};
+
+async function handleWorkerMessage(msg: WorkerInboundMessage): Promise<void> {
+  try {
+    if (msg.type === 'tick') {
+      fastForward(msg);
+      return;
+    }
     if (msg.type === 'run') {
+      if (typeof msg.heapLimitBytes === 'number' && Number.isFinite(msg.heapLimitBytes)) {
+        heapLimitBytes = Math.max(0, msg.heapLimitBytes);
+      }
+      framesSinceMemCheck = 0;
       stopLoop();
+      // 只有「重新執行」才清除背景音樂；startLoop() 內部的 stopLoop 不可清除，
+      // 否則頂層（passport.start 之前）呼叫的 bgm_start 與平台自動播放會被立即取消
+      self.postMessage({ type: 'bgmStop' });
       cmdQueue = [];
       stderrBuf = '';
       storageMap = msg.storage ? { ...msg.storage } : {};
       isMuted = Boolean(msg.muted);
+      gameMuted = false;
       if (typeof msg.level === 'number') {
         currentMicLevel = Math.max(0, Math.min(100, Math.round(msg.level)));
       }
       if (!mp && msg.baseUrl) {
         await initMicroPython(msg.baseUrl);
-      } else if (mp) {
-        mp.FS.writeFile('/passport.py', PASSPORT_SHIM_PY);
-        mp.runPython(
-          `import sys\nif '/' not in sys.path:\n    sys.path.insert(0, '/')\nsys.modules.pop('passport', None)`
-        );
       }
+      installShimModules(msg.mediaPy);
+      mp?.runPython('import gc, _passport_host\ngc.collect()\n_passport_host.setMemBase(gc.mem_alloc())');
       self.postMessage({ type: 'ready' });
       mp?.runPython(msg.code || '');
       flushCmds();
+      checkMemory(true);
       self.postMessage({ type: 'heartbeat' });
     } else if (msg.type === 'button') {
       if (mp && msg.btn && msg.ev) {
@@ -887,6 +1302,7 @@ self.onmessage = async (event: MessageEvent) => {
           `import passport; passport._dispatch_button(${JSON.stringify(msg.btn)}, ${JSON.stringify(msg.ev)})`
         );
         flushCmds();
+        checkMemory(true);
         self.postMessage({ type: 'heartbeat' });
       }
     } else if (msg.type === 'mute') {
@@ -895,8 +1311,9 @@ self.onmessage = async (event: MessageEvent) => {
       currentMicLevel = Math.max(0, Math.min(100, Math.round(msg.level ?? 0)));
     } else if (msg.type === 'stop') {
       stopLoop();
+      self.postMessage({ type: 'bgmStop' });
     }
   } catch (err) {
     reportError(err);
   }
-};
+}

@@ -4,6 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { EXTRA_BASES } from './asset-bases-extra.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const OUT_PATH = path.resolve(__dirname, '../public/assets/catalog.v1.json');
@@ -398,110 +399,66 @@ const OVERLAYS = {
   heart_tag: { label: '愛心印', kw: '愛心 治癒 友好', svg: '<circle cx="26" cy="7" r="2.2" fill="#fb7185"/><circle cx="28" cy="7" r="2.2" fill="#fb7185"/><path d="M24.2 8l2.8 3.2L29.8 8z" fill="#fb7185"/>' },
 };
 
-// 每個類別搭配最合適的調色盤與配件，產出乾淨語意化且數量落在 1,400~1,600 的目錄
-const CATEGORY_RECIPES = {
-  cats: {
-    palettes: ['orange_tabby', 'cream_vanilla', 'tuxedo_dark', 'calico_warm', 'sakura_pink', 'sky_azure'],
-    overlays: ['none', 'crown', 'helmet', 'wizard_hat'],
-  },
-  animals: {
-    palettes: ['cream_vanilla', 'emerald_leaf', 'choco_bear', 'sky_azure', 'honey_amber'],
-    overlays: ['none', 'ribbon', 'crown', 'sparkle'],
-  },
-  heroes: {
-    palettes: ['sky_azure', 'ruby_flame', 'royal_purple', 'gold_sun', 'silver_mecha'],
-    overlays: ['none', 'crown', 'wings', 'fire_aura'],
-  },
-  monsters: {
-    palettes: ['emerald_leaf', 'crimson_boss', 'royal_purple', 'shadow_void', 'sky_azure'],
-    overlays: ['none', 'horns', 'crown', 'fire_aura'],
-  },
-  vehicles: {
-    palettes: ['ruby_flame', 'sky_azure', 'obsidian_neon', 'gold_sun', 'silver_mecha'],
-    overlays: ['none', 'sparkle', 'fire_aura', 'wings'],
-  },
-  items: {
-    palettes: ['gold_sun', 'ruby_flame', 'sky_azure', 'emerald_leaf', 'royal_purple'],
-    overlays: ['none', 'sparkle', 'star_badge', 'halo'],
-  },
-  food: {
-    palettes: ['peach_sweet', 'sakura_pink', 'honey_amber', 'cream_vanilla', 'mint_soda'],
-    overlays: ['none', 'sparkle', 'heart_tag'],
-  },
-  nature: {
-    palettes: ['emerald_leaf', 'gold_sun', 'sky_azure', 'midnight_star', 'sakura_pink'],
-    overlays: ['none', 'sparkle', 'star_badge'],
-  },
-  buildings: {
-    palettes: ['stone_castle', 'cream_vanilla', 'midnight_star', 'ruby_flame', 'gold_sun'],
-    overlays: ['none', 'crown', 'fire_aura'],
-  },
-  effects_ui: {
-    palettes: ['gold_sun', 'ruby_flame', 'sky_azure', 'royal_purple', 'obsidian_neon'],
-    overlays: ['none', 'sparkle', 'fire_aura'],
-  },
+// 各類別的預設色盤（原型可用 pal 欄位個別指定）；ID 不帶色盤字尾時就用這個
+const CATEGORY_DEFAULT_PALETTE = {
+  cats: 'orange_tabby',
+  animals: 'cream_vanilla',
+  heroes: 'sky_azure',
+  monsters: 'emerald_leaf',
+  vehicles: 'ruby_flame',
+  items: 'gold_sun',
+  food: 'choco_bear',
+  nature: 'emerald_leaf',
+  buildings: 'stone_castle',
+  obstacles: 'stone_castle',
+  props: 'choco_bear',
+  ui: 'sky_azure',
+  emoji: 'gold_sun',
+  effects_ui: 'gold_sun',
 };
 
+// 動物／人物／怪物已改由「角色組合器」在執行期產生（src/data/creaturePresets.ts），這些舊手繪原型不再輸出
+const REPLACED_BY_COMPOSER = new Set([
+  'ani_puppy', 'ani_bunny', 'ani_dino', 'ani_bear', 'ani_frog', 'ani_penguin', 'ani_fox', 'ani_duck',
+  'hero_knight', 'hero_ninja', 'hero_mage', 'hero_astro', 'hero_robot', 'hero_archer', 'hero_pirate', 'hero_fairy',
+  'mon_slime', 'mon_dragon', 'mon_ghost', 'mon_bat', 'mon_goblin', 'mon_alien',
+]);
+
+// 點陣素材包（python scripts/build-sprites.py 產生）裡已有的原型不再輸出手繪 SVG，只留檢索用的中文名與關鍵字；
+// 素材包不存在或缺某個 id 時，才把手繪 SVG 寫進目錄當備援。建置順序：先 build-sprites.py，再執行本腳本。
+const SPRITES_PATH = path.resolve(__dirname, '../public/assets/sprites.v1.json');
+const SPRITE_IDS = fs.existsSync(SPRITES_PATH) ? new Set(Object.keys(JSON.parse(fs.readFileSync(SPRITES_PATH, 'utf8')).sprites || {})) : new Set();
+
 function buildCatalog() {
-  const items = [];
-  const seenIds = new Set();
-
-  for (const [baseKey, baseInfo] of Object.entries(BASES)) {
-    const recipe = CATEGORY_RECIPES[baseInfo.cat];
-    for (const palKey of recipe.palettes) {
-      const pal = PALETTES[palKey];
-      for (const ovKey of recipe.overlays) {
-        const ov = OVERLAYS[ovKey];
-        const id = ovKey === 'none' ? `${baseKey}_${palKey}` : `${baseKey}_${palKey}_${ovKey}`;
-        if (seenIds.has(id)) continue;
-        seenIds.add(id);
-
-        const zhName =
-          ovKey === 'none'
-            ? `${pal.label}${baseInfo.name}`
-            : `${pal.label}${ov.label}${baseInfo.name}`;
-        const kw = `${baseInfo.kw} ${pal.kw} ${ov.kw}`.trim();
-        // 緊湊陣列：[id, category, zhName, baseKey, paletteKey, overlayKey, keywords]
-        items.push([id, baseInfo.cat, zhName, baseKey, palKey, ovKey, kw]);
-      }
-    }
-  }
-
-  // 若不足 1200 或超過 1800 自動檢核
-  if (items.length < 1000 || items.length > 2000) {
-    throw new Error(`Catalog item count ${items.length} out of expected 1000..2000 range`);
-  }
-
-  const basesCompact = {};
-  for (const [k, v] of Object.entries(BASES)) {
-    basesCompact[k] = v.svg;
-  }
-
-  const overlaysCompact = {};
-  for (const [k, v] of Object.entries(OVERLAYS)) {
-    overlaysCompact[k] = v.svg;
+  const bases = {};
+  // 擴充包的同名原型會覆蓋舊版（之後依參考圖重製時，只要替換 svg 字串即可，引擎不需更動）
+  for (const [key, info] of Object.entries({ ...BASES, ...EXTRA_BASES })) {
+    if (REPLACED_BY_COMPOSER.has(key)) continue;
+    const pal = info.pal || CATEGORY_DEFAULT_PALETTE[info.cat];
+    if (!PALETTES[pal]) throw new Error(`原型 ${key} 的預設色盤 ${pal} 不存在`);
+    if (!/^[a-z]+_[a-z0-9_]+$/.test(key)) throw new Error(`原型 ID 不符合命名慣例：${key}`);
+    // 緊湊陣列：[category, zhName, keywords, defaultPalette, svgTemplate]
+    // 原型可用 vb: 48 宣告原生 48×48 畫布（預設 32）
+    const svg = SPRITE_IDS.has(key) ? '' : info.svg;
+    bases[key] = info.vb === 48 && svg ? [info.cat, info.name, info.kw, pal, svg, 48] : [info.cat, info.name, info.kw, pal, svg];
   }
 
   const palettesCompact = {};
   for (const [k, v] of Object.entries(PALETTES)) {
-    palettesCompact[k] = {
-      m: v.main,
-      s: v.sub,
-      a: v.accent,
-      k: v.stroke,
-      h: v.hi,
-      e: v.eye,
-    };
+    palettesCompact[k] = { m: v.main, s: v.sub, a: v.accent, k: v.stroke, h: v.hi, e: v.eye };
+  }
+  const overlaysCompact = {};
+  for (const [k, v] of Object.entries(OVERLAYS)) {
+    if (k !== 'none') overlaysCompact[k] = v.svg;
   }
 
   return {
-    version: 1,
-    total: items.length,
-    categories: Object.keys(CATEGORY_RECIPES),
+    version: 2,
+    total: Object.keys(bases).length,
+    categories: Array.from(new Set(Object.values(bases).map((b) => b[0]))),
     palettes: palettesCompact,
-    bases: basesCompact,
     overlays: overlaysCompact,
-    items,
+    bases,
   };
 }
 
@@ -511,9 +468,10 @@ const jsonText = JSON.stringify(catalog);
 fs.writeFileSync(OUT_PATH, jsonText, 'utf8');
 
 const countsByCat = {};
-for (const it of catalog.items) {
-  countsByCat[it[1]] = (countsByCat[it[1]] || 0) + 1;
+for (const b of Object.values(catalog.bases)) {
+  countsByCat[b[0]] = (countsByCat[b[0]] || 0) + 1;
 }
 console.log(`Generated ${OUT_PATH}`);
-console.log(`Total assets: ${catalog.total}, file size: ${(Buffer.byteLength(jsonText) / 1024).toFixed(1)} KB`);
-console.log('Category counts:', countsByCat);
+console.log(`其中 ${Object.values(catalog.bases).filter((b) => b[4]).length} 個帶備援 SVG（素材包沒有的）`);
+console.log(`手繪原型：${catalog.total} 個，檔案大小：${(Buffer.byteLength(jsonText) / 1024).toFixed(1)} KB`);
+console.log('各類別數量:', countsByCat);

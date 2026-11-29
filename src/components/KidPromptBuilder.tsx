@@ -34,6 +34,7 @@ import type {
   GameSpecDraft,
   GenerationMode,
   LintResult,
+  ProjectRecording,
   ScannedDrawingAsset,
 } from '../types/app';
 import { TimeMachinePanel } from './TimeMachinePanel';
@@ -67,6 +68,10 @@ interface KidPromptBuilderProps {
   activeBgm: CustomBgmTrack | null;
   onOpenMagicMusic: () => void;
   onClearActiveBgm: () => void;
+  /** 音訊：目前作品的錄音（最多 6 段） */
+  recordings?: ProjectRecording[];
+  /** 音訊：開啟魔法錄音室 */
+  onOpenMagicRecorder?: () => void;
 }
 
 const SIMPLE_IDEA_STICKERS = [
@@ -112,6 +117,8 @@ export const KidPromptBuilder: React.FC<KidPromptBuilderProps> = ({
   activeBgm,
   onOpenMagicMusic,
   onClearActiveBgm,
+  recordings = [],
+  onOpenMagicRecorder,
 }) => {
   const [subTab, setSubTab] = React.useState<StudioSubTab>('ai');
   const [createStyle, setCreateStyle] = React.useState<CreatePromptStyle>('simple');
@@ -328,8 +335,8 @@ export const KidPromptBuilder: React.FC<KidPromptBuilderProps> = ({
               </div>
             </div>
 
-            {/* 雙魔法素材工具方塊：🖍️ 畫角色 + 🎹 彈音樂 */}
-            <div className="grid grid-cols-2 gap-2">
+            {/* 魔法素材工具方塊：🖍️ 畫角色 + 🎹 彈音樂 + 🎙️ 錄聲音 */}
+            <div className={`grid gap-2 ${onOpenMagicRecorder ? 'grid-cols-3' : 'grid-cols-2'}`}>
               <button
                 type="button"
                 data-testid="open-magic-drawing-btn"
@@ -365,16 +372,39 @@ export const KidPromptBuilder: React.FC<KidPromptBuilderProps> = ({
                   <div className="min-w-0">
                     <div className="text-xs font-black text-violet-950">彈背景音樂</div>
                     <div className="truncate text-[10px] font-bold text-violet-600">
-                      {activeBgm ? `♪ ${activeBgm.name}` : '16 拍彩虹琴鍵'}
+                      {activeBgm ? `♪ ${activeBgm.name}` : '彩虹琴鍵＋旋律庫'}
                     </div>
                   </div>
                 </div>
                 <Music className="h-4 w-4 shrink-0 text-violet-500" />
               </button>
+
+              {onOpenMagicRecorder && (
+                <button
+                  type="button"
+                  data-testid="open-magic-recorder-btn"
+                  onClick={() => {
+                    triggerHaptic(10);
+                    onOpenMagicRecorder();
+                  }}
+                  className="flex min-h-11 items-center justify-between gap-2 rounded-xl border border-rose-200 bg-rose-50/70 px-3 py-2 text-left transition hover:bg-rose-100/70 active:scale-98"
+                >
+                  <div className="flex min-w-0 items-center gap-2">
+                    <span className="text-lg">🎙️</span>
+                    <div className="min-w-0">
+                      <div className="text-xs font-black text-rose-950">錄遊戲音效</div>
+                      <div className="truncate text-[10px] font-bold text-rose-600">
+                        {recordings.length > 0 ? `已錄 ${recordings.length} 段` : '最長 3 秒'}
+                      </div>
+                    </div>
+                  </div>
+                  <Mic className="h-4 w-4 shrink-0 text-rose-500" />
+                </button>
+              )}
             </div>
 
             {/* 已選中的手繪圖 & 自彈音樂狀態膠囊列 */}
-            {(selectedDrawings.length > 0 || activeBgm) && (
+            {(selectedDrawings.length > 0 || activeBgm || recordings.length > 0) && (
               <div
                 data-testid="attached-drawings-strip"
                 className="flex items-center gap-2 overflow-x-auto pb-0.5"
@@ -417,6 +447,19 @@ export const KidPromptBuilder: React.FC<KidPromptBuilderProps> = ({
                     </button>
                   </div>
                 )}
+
+                {recordings.map((r) => (
+                  <button
+                    key={r.id}
+                    type="button"
+                    data-testid={`attached-recording-chip-${r.slot}`}
+                    onClick={onOpenMagicRecorder}
+                    className="flex shrink-0 items-center gap-1.5 rounded-xl border border-rose-300 bg-rose-50 px-2.5 py-1.5 text-[11px] font-black text-rose-900"
+                  >
+                    <span>🎙️</span>
+                    <span>{r.name}</span>
+                  </button>
+                ))}
               </div>
             )}
           </div>
