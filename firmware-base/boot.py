@@ -33,6 +33,70 @@ except ImportError:
     ADC = None
     Pin = None
 
+
+# ---------------------------------------------------------------------------
+# 開機第一件事：用底座「凍結」在韌體裡的 st7789 驅動（不需在 RAM 編譯，幾乎不佔記憶體）
+# 初始化螢幕並清成單色。這樣即使之後 passport.py 載入失敗（MemoryError、ImportError、SyntaxError），
+# 螢幕也不會停在未初始化的雜訊畫面，而是顯示精簡的錯誤訊息；完整 Traceback 一律從 USB 序列埠印出。
+# 注意：底座 st7789 的 text() 只畫得出 A-Z、0-9、空白、- > :（其他字元會變成 -），因此訊息用英文大寫。
+# ---------------------------------------------------------------------------
+_EARLY_LCD = None
+
+
+def _early_screen():
+    try:
+        from st7789 import ST7789
+
+        lcd = ST7789()
+        lcd.fill(0x0000)
+        lcd.text("AI PASSPORT", 54, 136, 0xFFFF, 2)
+        lcd.text("LOADING", 78, 166, 0x07E0, 2)
+        return lcd
+    except Exception as e:
+        print("===PASSPORT_EARLY_LCD_FAIL===", repr(e))
+        return None
+
+
+def _lcd_error(title, exc=None, _gc=gc):
+    """在螢幕上顯示精簡錯誤（例外類型與訊息前幾十個字）；本身失敗也不影響後續流程"""
+    global _EARLY_LCD
+    try:
+        _gc.collect()
+        lcd = _EARLY_LCD
+        if lcd is None:
+            from st7789 import ST7789
+
+            lcd = ST7789()
+            _EARLY_LCD = lcd
+        lcd.fill(0x8000)
+        lcd.text("ERROR", 90, 40, 0xFFFF, 2)
+        lcd.text(str(title)[:19], 6, 80, 0xFFE0, 2)
+        if exc is not None:
+            lcd.text(type(exc).__name__[:19], 6, 120, 0xFFFF, 2)
+            msg = str(exc)
+            y = 160
+            for i in range(0, min(len(msg), 152), 38):
+                lcd.text(msg[i : i + 38], 6, y, 0xFFFF, 1)
+                y += 14
+        lcd.text("USB LOG HAS DETAILS", 6, 290, 0xFFFF, 1)
+    except Exception as e:
+        print("===PASSPORT_LCD_ERROR_FAIL===", repr(e))
+
+
+_EARLY_LCD = _early_screen()
+
+
+def _log_mem(tag, _gc=gc):
+    """從 USB 印出目前可用堆積（給「讀取掌機開機訊息」回報實機記憶體用）"""
+    try:
+        _gc.collect()
+        print("===PASSPORT_MEM===", tag, "free", _gc.mem_free(), "alloc", _gc.mem_alloc())
+    except Exception:
+        pass
+
+
+_log_mem("boot")
+
 CRASH_STATE_PATH = "/crash_state.json"
 CRASH_STATE_TMP = "/crash_state.json.tmp"
 MAX_CRASH_COUNT = 3
@@ -168,7 +232,10 @@ def _enter_safe_mode(reason, detail=""):
         print("Portal error:", repr(portal_err))
 
 
-def _run_user_main(crash_count, _sys=sys, _gc=gc, _save=_save_crash_state, _fmt=_format_exception, _safe=_enter_safe_mode):
+def _run_user_main(
+    crash_count, _sys=sys, _gc=gc, _save=_save_crash_state, _fmt=_format_exception, _safe=_enter_safe_mode, _lcd=_lcd_error,
+    _mem=_log_mem,
+):
     """在 __main__ 命名空間執行 /main.py（讓 _FONT_16 等全域可被讀取）並攔截任何 Python 錯誤"""
     main_mod = _sys.modules.get("__main__")
     ns = main_mod.__dict__ if main_mod is not None else {"__name__": "__main__"}
@@ -176,12 +243,21 @@ def _run_user_main(crash_count, _sys=sys, _gc=gc, _save=_save_crash_state, _fmt=
         return "already"
     ns["_PASSPORT_BOOT_RAN"] = True
     try:
+        # 先在這裡載入 passport（作品的 import passport 會直接用快取），並印出前後的可用記憶體，
+        # 讓「讀取掌機開機訊息」能回報實機數字；記憶體不足時會被下面的 MemoryError 攔下並顯示在螢幕上
+        _mem("before-passport")
+        try:
+            import passport  # noqa: F401
+        except ImportError as exc:
+            print("===PASSPORT_IMPORT_FAIL===", repr(exc))
+        _mem("after-passport")
         with open("/main.py", "r") as f:
             code = f.read()
         compiled = compile(code, "/main.py", "exec")
         # 釋放原始碼字串，只保留編譯後的 bytecode（ESP32-C3 無 PSRAM，RAM 很寶貴）
         del code
         _gc.collect()
+        _mem("before-main")
         exec(compiled, ns, ns)
         _save(0, "")
         return "finished"
@@ -197,11 +273,14 @@ def _run_user_main(crash_count, _sys=sys, _gc=gc, _save=_save_crash_state, _fmt=
         _gc.collect()
         tb = _fmt(exc)
         _save(crash_count + 1, tb)
+        # 先用凍結驅動把錯誤畫在螢幕上：救援模式需要載入 passport，記憶體不足時它多半也起不來
+        _lcd("OUT OF MEMORY", exc)
         _safe("記憶體不足，程式無法執行", tb)
         return "crashed"
     except Exception as exc:
         tb = _fmt(exc)
         _save(crash_count + 1, tb)
+        _lcd("PROGRAM ERROR", exc)
         _safe("程式執行發生錯誤", tb)
         return "crashed"
 
@@ -249,5 +328,19 @@ def main(_os=os):
         idle("請用 USB 重新傳檔")
 
 
+def _boot_entry(_main=main, _lcd=_lcd_error, _fmt=_format_exception, _idle=_idle_forever):
+    """boot.py 本身的任何例外都要看得見：USB 印出完整 Traceback、螢幕顯示精簡錯誤，然後停在待機（可用 USB Ctrl-C 接手）"""
+    try:
+        _main()
+    except KeyboardInterrupt:
+        raise
+    except BaseException as exc:
+        print("===PASSPORT_TRACEBACK_BEGIN===")
+        print(_fmt(exc))
+        print("===PASSPORT_TRACEBACK_END===")
+        _lcd("BOOT ERROR", exc)
+        _idle("開機程式發生錯誤", False)
+
+
 if __name__ == "__main__":
-    main()
+    _boot_entry()

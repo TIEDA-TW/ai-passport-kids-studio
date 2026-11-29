@@ -344,4 +344,74 @@ print("JSON:" + json.dumps({"res": res, "calls": [list(c) for c in calls], "ran"
     expect(r.calls[0][0]).toBe('safe');
     expect(r.ran).toBe(false);
   });
+
+  it('開機第一件事就用凍結的 st7789 驅動清畫面；main.py 記憶體不足／匯入失敗時螢幕顯示精簡錯誤', () => {
+    const r = runPyJson<{ early: string[][]; mem: string[][]; imp: string[][]; calls: string[][] }>(
+      mp,
+      out,
+      prelude +
+        `
+import sys as _s
+LCDLOG = []
+class _FakeLcd:
+    def __init__(self, *a, **k):
+        LCDLOG.append(["init"])
+    def fill(self, c):
+        LCDLOG.append(["fill", str(c)])
+    def text(self, m, x, y, c=0xFFFF, scale=2, background=None):
+        LCDLOG.append(["text", str(m)])
+class _St:
+    ST7789 = _FakeLcd
+_s.modules["st7789"] = _St
+# 1) 重新執行 boot.py 的開機畫面（模擬實機開機：模組層級就會清畫面）
+early_ns = {"__name__": "early"}
+exec(open("/pboot.py").read(), early_ns)
+early = list(LCDLOG)
+LCDLOG.clear()
+pboot._EARLY_LCD = _FakeLcd()
+LCDLOG.clear()
+# 2) main.py 拋出 MemoryError
+f = open("/main.py", "w"); f.write("raise MemoryError('memory allocation failed, allocating 4096 bytes')\\n"); f.close()
+run_boot()
+mem = list(LCDLOG)
+LCDLOG.clear()
+del g["_PASSPORT_BOOT_RAN"]
+calls.clear()
+# 3) main.py 匯入不存在的模組（例如 passport 載入失敗）
+f = open("/main.py", "w"); f.write("import passport_missing_xyz\\n"); f.close()
+run_boot()
+imp = list(LCDLOG)
+del _s.modules["st7789"]
+print("JSON:" + json.dumps({"early": early, "mem": mem, "imp": imp, "calls": [list(c) for c in calls]}))
+`
+    );
+    expect(r.early[0]).toEqual(['init']);
+    expect(r.early).toContainEqual(['fill', '0']);
+    expect(r.early).toContainEqual(['text', 'AI PASSPORT']);
+    expect(r.mem).toContainEqual(['fill', String(0x8000)]);
+    expect(r.mem).toContainEqual(['text', 'OUT OF MEMORY']);
+    expect(r.mem).toContainEqual(['text', 'MemoryError']);
+    expect(r.mem.some((c) => c[0] === 'text' && c[1].startsWith('memory allocation failed'))).toBe(true);
+    expect(r.imp).toContainEqual(['text', 'PROGRAM ERROR']);
+    expect(r.imp).toContainEqual(['text', 'ImportError']);
+    // 畫完錯誤後仍會進入救援模式再待機
+    expect(r.calls.map((c) => c[0])).toEqual(['safe', 'idle']);
+  });
+
+  it('沒有 st7789 模組（模擬器或驅動缺失）時開機畫面與錯誤畫面都只印出訊息，不會讓 boot.py 失敗', () => {
+    const r = runPyJson<{ res: string }>(
+      mp,
+      out,
+      prelude +
+        `
+pboot._EARLY_LCD = None
+f = open("/main.py", "w"); f.write("1/0\\n"); f.close()
+res = run_boot()
+print("JSON:" + json.dumps({"res": res}))
+`
+    );
+    expect(r.res).toBe('idle');
+    expect(out.some((l) => l.includes('PASSPORT_LCD_ERROR_FAIL'))).toBe(true);
+  });
 });
+

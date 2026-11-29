@@ -2,12 +2,14 @@ import React from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  ClipboardCopy,
   Download,
   FileCode2,
   FileJson,
   Flame,
   Loader2,
   Package,
+  ScrollText,
   Smartphone,
   Usb,
   Wifi,
@@ -18,8 +20,14 @@ import {
 import { triggerHaptic } from '../hooks/usePwaInstall';
 import { flashFullFirmwareOverUsb } from '../services/espFlasher';
 import type { PlatformMediaBundle } from '../services/mediaInjector';
-import { requestAiPassportPort, syncViaRawRepl } from '../services/mpremoteWeb';
-import { detectDeviceCapabilities, isPortSelectionCancelled } from '../services/serialTransport';
+import { readDeviceBootLog, requestAiPassportPort, syncViaRawRepl } from '../services/mpremoteWeb';
+import {
+  detectDeviceCapabilities,
+  formatDiagnostics,
+  isDeviceTransportError,
+  isPortSelectionCancelled,
+  type DeviceTransportError,
+} from '../services/serialTransport';
 import type { FlashProgress } from '../types/app';
 import { GameButton } from '../ui-next/ds/GameButton';
 import { Glyph } from '../ui-next/ds/Glyph';
@@ -50,6 +58,40 @@ interface DeviceHubViewProps {
 
 type PassportPort = Awaited<ReturnType<typeof requestAiPassportPort>>;
 
+/** 傳輸失敗卡片的內容：孩子看得懂的說明 + 給大人截圖的診斷資訊 */
+interface TransportFailure {
+  /** true：掌機不是本平台的系統，下一步是完整安裝 */
+  suggestFull: boolean;
+  diag: string;
+}
+
+/** 依失敗種類換成目前語言的說明；回傳 null 代表沿用服務層原本的訊息 */
+function transportFailureText(err: DeviceTransportError): string | null {
+  switch (err.kind) {
+    case 'no-response':
+      return t('hub.fail.noResponse');
+    case 'factory-firmware':
+      return t('hub.fail.factory');
+    case 'not-micropython':
+      return t('hub.fail.notMp');
+    case 'timeout':
+      if (err.diagnostics.step === 'flash-connect') return t('hub.fail.flashConnect');
+      if (err.diagnostics.step === 'flash-write') return t('hub.fail.flashWrite');
+      return t('hub.fail.timeout');
+    default:
+      return null;
+  }
+}
+
+async function copyText(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 // 裝進掌機：USB 同步／整機燒錄、Wi-Fi 傳檔說明、下載 .py；家長區另有 .bin／.json 與 App 安裝狀態
 export const DeviceHubView: React.FC<DeviceHubViewProps> = ({
   appName,
@@ -74,6 +116,19 @@ export const DeviceHubView: React.FC<DeviceHubViewProps> = ({
   const [rawDetail, setRawDetail] = React.useState<string | null>(null);
   const [deviceTraceback, setDeviceTraceback] = React.useState<string | null>(null);
   const [logs, setLogs] = React.useState<string[]>([]);
+  const [failure, setFailure] = React.useState<TransportFailure | null>(null);
+  /** 完整安裝前的大人確認（會取代原廠系統與 Recovery） */
+  const [confirmFull, setConfirmFull] = React.useState(false);
+  const [bootLog, setBootLog] = React.useState<string | null>(null);
+  const [bootLogBusy, setBootLogBusy] = React.useState(false);
+  const [copied, setCopied] = React.useState<'diag' | 'boot' | null>(null);
+  // 快速同步失敗後「改用完整安裝」沿用同一個已授權的序列埠（open 不需要使用者手勢）
+  const lastPort = React.useRef<PassportPort | null>(null);
+  const confirmRef = React.useRef<HTMLDivElement | null>(null);
+  // 確認面板在 USB 區塊裡；從失敗卡片打開時手機上可能在畫面外，捲過去讓孩子／大人看得到
+  React.useEffect(() => {
+    if (confirmFull) confirmRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+  }, [confirmFull]);
   // 本元件自己組的訊息（已是目前語言）：顯示時不要再當成服務層的繁中訊息轉換
   const ownMessages = React.useRef(new Set<string>());
   const own = (m: string) => {
@@ -105,14 +160,38 @@ export const DeviceHubView: React.FC<DeviceHubViewProps> = ({
     }
   };
 
+  // 傳輸錯誤 → 進度卡訊息；DeviceTransportError 另外記下診斷資訊
+  const reportTransportError = (err: unknown, hintKey: 'hub.err.syncHint' | 'hub.err.flashHint') => {
+    if (isDeviceTransportError(err)) {
+      const friendly = transportFailureText(err);
+      setFailure({
+        suggestFull: err.kind === 'no-response' || err.kind === 'factory-firmware' || err.kind === 'not-micropython',
+        diag: formatDiagnostics(err.diagnostics),
+      });
+      if (friendly) {
+        setRawDetail(null);
+        setProgress({ stage: 'error', percent: 0, message: own(friendly) });
+        return;
+      }
+    }
+    setProgress({ stage: 'error', percent: 0, message: own(failMessage(err, hintKey, true)) });
+  };
+
+  const resetRunState = () => {
+    setDeviceTraceback(null);
+    setRawDetail(null);
+    setFailure(null);
+    setConfirmFull(false);
+    setLogs([]);
+  };
+
   const handleRawReplSync = async (anyDevice = false) => {
     const port = await pickPort(anyDevice);
     if (!port) return;
+    lastPort.current = port;
     triggerHaptic(15);
     setBusy(true);
-    setDeviceTraceback(null);
-    setRawDetail(null);
-    setLogs([]);
+    resetRunState();
     try {
       // 作品媒體（背景音樂與錄音）一併同步
       const res = await syncViaRawRepl(
@@ -143,24 +222,20 @@ export const DeviceHubView: React.FC<DeviceHubViewProps> = ({
         setProgress(null);
         return;
       }
-      setProgress({
-        stage: 'error',
-        percent: 0,
-        message: own(failMessage(err, 'hub.err.syncHint', true)),
-      });
+      reportTransportError(err, 'hub.err.syncHint');
     } finally {
       setBusy(false);
     }
   };
 
-  const handleFullFlash = async (anyDevice = false) => {
-    const port = await pickPort(anyDevice);
+  /** reusePort：快速同步失敗後直接沿用同一個序列埠；否則點擊後第一件事就跳出裝置選擇 */
+  const handleFullFlash = async (anyDevice = false, reusePort?: PassportPort | null) => {
+    const port = reusePort ?? (await pickPort(anyDevice));
     if (!port) return;
+    lastPort.current = port;
     triggerHaptic(15);
     setBusy(true);
-    setDeviceTraceback(null);
-    setRawDetail(null);
-    setLogs([]);
+    resetRunState();
     try {
       await flashFullFirmwareOverUsb({
         appName,
@@ -177,14 +252,44 @@ export const DeviceHubView: React.FC<DeviceHubViewProps> = ({
         setProgress(null);
         return;
       }
-      setProgress({
-        stage: 'error',
-        percent: 0,
-        message: own(failMessage(err, 'hub.err.flashHint', true)),
-      });
+      reportTransportError(err, 'hub.err.flashHint');
     } finally {
       setBusy(false);
     }
+  };
+
+  // 給大人用的診斷：重新啟動掌機並記錄約 8 秒的開機訊息
+  const handleBootLog = async (anyDevice = false) => {
+    const port = await pickPort(anyDevice);
+    if (!port) return;
+    lastPort.current = port;
+    setBusy(true);
+    setBootLogBusy(true);
+    setCopied(null);
+    let live = '';
+    setBootLog('');
+    try {
+      const res = await readDeviceBootLog(port, {
+        onText: (txt) => {
+          live += txt;
+          setBootLog(live);
+        },
+      });
+      const header = [
+        `USB: ${res.usbId}  adapter: ${res.adapter}  platform: ${res.platform}`,
+        `reset: ${res.resetMethod}  bytes: ${res.bytes}`,
+        ...res.notes,
+        '----',
+      ].join('\n');
+      setBootLog(`${header}\n${res.text || t('hub.bootlog.empty')}`);
+    } finally {
+      setBootLogBusy(false);
+      setBusy(false);
+    }
+  };
+
+  const doCopy = async (which: 'diag' | 'boot', text: string) => {
+    if (await copyText(text)) setCopied(which);
   };
   const [showAllDevices, setShowAllDevices] = React.useState(false);
 
@@ -255,6 +360,25 @@ export const DeviceHubView: React.FC<DeviceHubViewProps> = ({
                 <pre className="whitespace-pre-wrap break-words rounded-xl bg-nx-ink p-2.5 font-mono text-sm text-nx-panel">{rawDetail}</pre>
               </details>
             )}
+            {progress.stage === 'error' && failure?.suggestFull && !busy && (
+              <div className="mt-3 space-y-2">
+                <p className="text-[15px] font-bold leading-snug text-nx-ink">{t('hub.fail.next')}</p>
+                <GameButton tone="yellow" size="md" fullWidth onClick={() => setConfirmFull(true)}>
+                  <Flame size={20} strokeWidth={2.5} aria-hidden="true" />
+                  {t('hub.fail.useFull')}
+                </GameButton>
+              </div>
+            )}
+            {progress.stage === 'error' && failure && (
+              <details className="mt-2">
+                <summary className="min-h-12 cursor-pointer py-3 text-[15px] font-black text-nx-muted">{t('hub.diag.title')}</summary>
+                <pre className="whitespace-pre-wrap break-all rounded-xl bg-nx-ink p-2.5 font-mono text-sm text-nx-panel">{failure.diag}</pre>
+                <GameButton tone="white" size="sm" className="mt-2" onClick={() => void doCopy('diag', failure.diag)}>
+                  <ClipboardCopy size={18} strokeWidth={2.5} aria-hidden="true" />
+                  {copied === 'diag' ? t('hub.diag.copied') : t('hub.diag.copy')}
+                </GameButton>
+              </details>
+            )}
           </div>
         )}
 
@@ -286,7 +410,7 @@ export const DeviceHubView: React.FC<DeviceHubViewProps> = ({
                 size="md"
                 fullWidth
                 disabled={busy}
-                onClick={() => void handleFullFlash(showAllDevices)}
+                onClick={() => setConfirmFull(true)}
                 className="!h-auto !items-start !justify-start !py-3 text-left"
               >
                 <Flame size={24} strokeWidth={2.5} className="mt-0.5 shrink-0 text-nx-ember" aria-hidden="true" />
@@ -296,6 +420,33 @@ export const DeviceHubView: React.FC<DeviceHubViewProps> = ({
                 </span>
               </GameButton>
             </div>
+            {confirmFull && (
+              <div ref={confirmRef} role="alertdialog" aria-labelledby="full-warn-title" className="space-y-2.5 rounded-2xl border-2 border-nx-edge bg-nx-coral p-3.5">
+                <p id="full-warn-title" className="flex items-center gap-2 text-base font-black text-nx-ink">
+                  <AlertTriangle size={20} className="shrink-0 text-nx-rose" aria-hidden="true" />
+                  {t('hub.full.warnTitle')}
+                </p>
+                <p className="text-[15px] font-bold leading-snug text-nx-ink">{t('hub.full.warn')}</p>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <GameButton
+                    tone="purple"
+                    size="md"
+                    fullWidth
+                    disabled={busy}
+                    onClick={() => {
+                      setConfirmFull(false);
+                      // 快速同步剛失敗時沿用同一個序列埠；否則這次點擊就是取得序列埠的使用者手勢
+                      void handleFullFlash(showAllDevices, failure?.suggestFull ? lastPort.current : null);
+                    }}
+                  >
+                    {t('hub.full.confirm')}
+                  </GameButton>
+                  <GameButton tone="white" size="md" fullWidth onClick={() => setConfirmFull(false)}>
+                    {t('hub.full.cancel')}
+                  </GameButton>
+                </div>
+              </div>
+            )}
             <label className="flex min-h-12 cursor-pointer items-center gap-3 rounded-2xl bg-nx-panel px-3 py-2 text-[15px] font-bold text-nx-ink">
               <input
                 type="checkbox"
@@ -305,6 +456,39 @@ export const DeviceHubView: React.FC<DeviceHubViewProps> = ({
               />
               {t('hub.allDevices')}
             </label>
+            <details className="rounded-2xl bg-nx-panel px-3">
+              <summary className="flex min-h-12 cursor-pointer items-center gap-2 py-3 text-[15px] font-black text-nx-ink">
+                <ScrollText size={18} className="shrink-0 text-nx-purple" aria-hidden="true" />
+                {t('hub.bootlog.title')}
+              </summary>
+              <div className="space-y-2 pb-3">
+                <p className="text-[15px] font-bold leading-snug text-nx-muted">{t('hub.bootlog.desc')}</p>
+                <GameButton tone="white" size="md" fullWidth disabled={busy} onClick={() => void handleBootLog(showAllDevices)}>
+                  {bootLogBusy ? (
+                    <Loader2 size={20} className="shrink-0 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <ScrollText size={20} className="shrink-0" aria-hidden="true" />
+                  )}
+                  {bootLogBusy ? t('hub.bootlog.busy') : t('hub.bootlog.btn')}
+                </GameButton>
+                {bootLog !== null && (
+                  <>
+                    <pre
+                      aria-live="polite"
+                      className="max-h-72 overflow-auto whitespace-pre-wrap break-all rounded-xl bg-nx-ink p-2.5 font-mono text-sm text-nx-panel"
+                    >
+                      {bootLog}
+                    </pre>
+                    {!bootLogBusy && (
+                      <GameButton tone="white" size="sm" onClick={() => void doCopy('boot', bootLog)}>
+                        <ClipboardCopy size={18} strokeWidth={2.5} aria-hidden="true" />
+                        {copied === 'boot' ? t('hub.diag.copied') : t('hub.bootlog.copy')}
+                      </GameButton>
+                    )}
+                  </>
+                )}
+              </div>
+            </details>
           </Card>
         )}
 

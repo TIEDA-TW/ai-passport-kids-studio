@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { FakeRawReplPort } from './helpers/fakeRawReplPort';
+import { FakeForeignPort, FakeRawReplPort } from './helpers/fakeRawReplPort';
 import { loadNodeMicroPython, type NodeMp } from './helpers/micropythonNode';
 
 // 以 MicroPython WASM 模擬實機 Raw REPL，驗證傳輸流程（raw-paste、暫存檔改名、驗證、雜湊跳過、開機日誌）
@@ -10,6 +10,7 @@ let vfsFiles: Array<{ name: string; content: string | Uint8Array }> = [];
 
 vi.mock('../src/services/binPackager', () => ({
   getVfsSourceFiles: () => vfsFiles,
+  STALE_DEVICE_FILES: ['passport.py', 'captive_portal.py', 'font_cache.py', 'asset_cache.py'],
 }));
 vi.mock('../src/services/bitmapCompiler', () => ({
   compileBitmapsForApp: async () => {
@@ -18,14 +19,18 @@ vi.mock('../src/services/bitmapCompiler', () => ({
   },
 }));
 const requestPortMock = vi.fn();
-vi.mock('../src/services/serialTransport', () => ({
+vi.mock('../src/services/serialTransport', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/services/serialTransport')>()),
   requestCrossPlatformSerialPort: (...args: unknown[]) => {
     callOrder.push('requestPort');
     return requestPortMock(...args);
   },
 }));
 
-const { syncViaRawRepl, RawReplSession, extractDeviceTraceback } = await import('../src/services/mpremoteWeb');
+const { syncViaRawRepl, RawReplSession, extractDeviceTraceback, classifyProbeResponse, readDeviceBootLog } = await import(
+  '../src/services/mpremoteWeb'
+);
+const serialMod = await import('../src/services/serialTransport');
 
 let mp: NodeMp;
 let out: string[];
@@ -68,6 +73,16 @@ describe('syncViaRawRepl（MicroPython WASM 模擬實機）', () => {
     expect(port.exists('/snd_1.raw.tmp')).toBe(false);
     expect(port.closed).toBe(true);
     expect(requestPortMock).not.toHaveBeenCalled();
+  });
+
+  it('刪除舊版留下、會比 .mpy 優先載入的 passport.py／font_cache.py 等', async () => {
+    mp.runPython(`for _n in ('passport.py', 'font_cache.py', 'asset_cache.py', 'captive_portal.py'):\n    f = open('/' + _n, 'w'); f.write('# old'); f.close()`);
+    const port = new FakeRawReplPort(mp, out);
+    await syncViaRawRepl('x', undefined, undefined, undefined, undefined, { port: asPort(port), bootLogListenMs: 50 });
+    for (const n of ['passport.py', 'font_cache.py', 'asset_cache.py', 'captive_portal.py']) {
+      expect(port.exists(`/${n}`)).toBe(false);
+    }
+    expect(port.readFile('/main.py')).toContain('import passport');
   });
 
   it('裝置不支援 raw-paste 時退回一般 raw 模式', async () => {
@@ -162,5 +177,134 @@ describe('RawReplSession 細節', () => {
       extractDeviceTraceback('x\r\nTraceback (most recent call last):\r\n  File "main.py", line 3\r\nZeroDivisionError: divide by zero\r\n>>> ')
     ).toContain('ZeroDivisionError');
     expect(extractDeviceTraceback('all good')).toBeNull();
+  });
+});
+
+describe('快速同步：不是本平台系統時快速失敗並確實釋放資源', () => {
+  const run = (port: FakeForeignPort, extra: Record<string, unknown> = {}) =>
+    syncViaRawRepl('x', undefined, undefined, undefined, undefined, {
+      port: port as unknown as SerialPort,
+      bootLogListenMs: 50,
+      writeTimeoutMs: 300,
+      probeWindowMs: 400,
+      ...extra,
+    });
+
+  it('完全沒有回應 → 約 1.5 秒內判定 no-response，訊息提示改用完整安裝，序列埠已關閉', async () => {
+    const port = new FakeForeignPort('silent');
+    const t0 = Date.now();
+    const err = (await run(port, { probeWindowMs: 1500 }).catch((e) => e)) as InstanceType<typeof serialMod.DeviceTransportError>;
+    expect(Date.now() - t0).toBeLessThan(4000);
+    expect(serialMod.isDeviceTransportError(err)).toBe(true);
+    expect(err.kind).toBe('no-response');
+    expect(err.message).toContain('完整安裝');
+    expect(err.diagnostics.step).toBe('probe');
+    expect(err.diagnostics.probeBytes).toBe(0);
+    expect(err.diagnostics.usbId).toBe('303A:1001');
+    expect(port.writes).toBe(1); // 只送一次探測，不再重試
+    expect(port.closed).toBe(true);
+    expect(port.readerCancelled).toBe(true);
+  });
+
+  it('有回應但沒有 MicroPython 提示 → not-micropython，診斷含位元組數與跳脫後的預覽', async () => {
+    const port = new FakeForeignPort('garbage');
+    const err = (await run(port).catch((e) => e)) as InstanceType<typeof serialMod.DeviceTransportError>;
+    expect(err.kind).toBe('not-micropython');
+    expect(err.message).toContain('不是本平台的系統');
+    expect(err.diagnostics.probeBytes).toBe(11);
+    expect(err.diagnostics.probePreview).toBe('\\x00\\xff\\x12garbage\\x7f');
+    expect(port.closed).toBe(true);
+  });
+
+  it('回應 ESP-IDF 日誌 → factory-firmware（原廠系統）', async () => {
+    const port = new FakeForeignPort('factory');
+    const err = (await run(port).catch((e) => e)) as InstanceType<typeof serialMod.DeviceTransportError>;
+    expect(err.kind).toBe('factory-firmware');
+    expect(err.message).toContain('原廠系統');
+  });
+
+  it('寫入永遠不結束：逾時、強制關閉底層 USB 裝置，不會因 polyfill 的 close() 一起卡死', async () => {
+    const port = new FakeForeignPort('stuck');
+    let deviceClosed = false;
+    serialMod.registerPortMeta(port as unknown as SerialPort, {
+      adapter: 'webusb-cdc',
+      device: {
+        vendorId: 0x303a,
+        productId: 0x1001,
+        opened: true,
+        close: async () => {
+          deviceClosed = true;
+          port.forceDeviceClose();
+        },
+      },
+    });
+    // 讓第一個探測封包被「硬體 FIFO」收下，之後的寫入卡住：模擬 enterRawRepl 期間卡住
+    const s = new RawReplSession(port as unknown as SerialPort, { writeTimeoutMs: 200 });
+    await s.open();
+    await s.writeBytes(new Uint8Array([0x03]));
+    const t0 = Date.now();
+    await expect(s.writeBytes(new Uint8Array([0x01]))).rejects.toThrow(/逾時/);
+    expect(s.poisoned).toBe(true);
+    await expect(s.writeBytes(new Uint8Array([0x01]))).rejects.toThrow(/失效/);
+    await s.close();
+    expect(Date.now() - t0).toBeLessThan(3000);
+    expect(deviceClosed).toBe(true);
+    expect(port.readerCancelled).toBe(true);
+  });
+
+  it('連線看門狗：探測後的流程卡住時整體逾時並釋放（沒有 WebUSB 裝置可強制關閉時也會結束）', async () => {
+    // 探測回 >>>（看起來是 MicroPython），之後進入 Raw REPL 的寫入全部卡住，且 close() 也卡住的最壞情況：
+    // 寫入期限故意設得比看門狗長，證明是整體看門狗結束了流程
+    const port = new FakeForeignPort('prompt-stuck');
+    const t0 = Date.now();
+    const err = (await run(port, { writeTimeoutMs: 5000, connectWatchdogMs: 600 }).catch((e) => e)) as InstanceType<
+      typeof serialMod.DeviceTransportError
+    >;
+    expect(err.kind).toBe('timeout');
+    expect(err.diagnostics.step).toBe('enter-raw-repl');
+    expect(err.diagnostics.probeBytes).toBe(6);
+    expect(port.writes).toBe(2);
+    expect(Date.now() - t0).toBeLessThan(5000);
+  });
+
+  it('classifyProbeResponse：MicroPython 提示、raw REPL、本平台標記都算 MicroPython', () => {
+    expect(classifyProbeResponse('\r\n>>> ')).toBe('micropython');
+    expect(classifyProbeResponse('raw REPL; CTRL-B to exit\r\n>')).toBe('micropython');
+    expect(classifyProbeResponse('Traceback (most recent call last):\r\n  File "main.py"\r\nKeyboardInterrupt:')).toBe('micropython');
+    expect(classifyProbeResponse('===PASSPORT_IDLE=== x')).toBe('micropython');
+    expect(classifyProbeResponse('')).toBe('no-response');
+    expect(classifyProbeResponse('\x1b[0;32mI (523) bsp: ready\x1b[0m\r\n')).toBe('factory-firmware');
+    expect(classifyProbeResponse('abc')).toBe('not-micropython');
+  });
+
+  it('正常底座：正在跑作品（一般 REPL 不在提示字元）時 Ctrl-C 仍能中斷並完成同步', async () => {
+    const port = new FakeRawReplPort(mp, out);
+    const res = await syncViaRawRepl('x', undefined, undefined, undefined, undefined, { port: asPort(port), bootLogListenMs: 50 });
+    expect(res.detectedTraceback).toBeNull();
+    expect(port.readFile('/main.py')).toContain('import passport');
+  });
+});
+
+describe('讀取掌機開機訊息（診斷工具）', () => {
+  it('USB-Serial-JTAG：以 RTS 脈衝硬體重置（DTR 先放低），擷取期限到就結束並關閉', async () => {
+    const port = new FakeForeignPort('silent');
+    const t0 = Date.now();
+    const res = await readDeviceBootLog(port as unknown as SerialPort, { durationMs: 600, writeTimeoutMs: 200 });
+    expect(Date.now() - t0).toBeLessThan(3000);
+    expect(res.resetMethod).toBe('usb-jtag-rts');
+    expect(port.signals[0]).toEqual({ dataTerminalReady: false, requestToSend: false });
+    expect(port.signals).toContainEqual({ requestToSend: true });
+    expect(port.signals[port.signals.length - 1]).toEqual({ requestToSend: false });
+    expect(res.usbId).toBe('303A:1001');
+    expect(port.closed).toBe(true);
+  });
+
+  it('MicroPython 底座：沒有收到資料時改送 Ctrl-D 軟重啟並擷取開機日誌', async () => {
+    const port = new FakeRawReplPort(mp, out, { bootLog: [{ delayMs: 20, text: '===PASSPORT_SAFE_MODE===\r\nREASON: test\r\n' }] });
+    const res = await readDeviceBootLog(asPort(port), { durationMs: 2200 });
+    expect(res.text).toContain('MPY: soft reboot');
+    expect(res.text).toContain('PASSPORT_SAFE_MODE');
+    expect(res.bytes).toBeGreaterThan(0);
+    expect(port.closed).toBe(true);
   });
 });

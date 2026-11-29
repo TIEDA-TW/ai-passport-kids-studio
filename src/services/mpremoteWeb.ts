@@ -1,7 +1,20 @@
-import { getVfsSourceFiles } from './binPackager';
+import { STALE_DEVICE_FILES, getVfsSourceFiles } from './binPackager';
 import type { PlatformMediaBundle } from './mediaInjector';
 import { compileBitmapsForApp } from './bitmapCompiler';
-import { requestCrossPlatformSerialPort, type SerialPortRequestOptions } from './serialTransport';
+import {
+  DeviceTransportError,
+  OperationTimeoutError,
+  baseDiagnostics,
+  escapePreview,
+  forceReleaseSerialPort,
+  isDeviceTransportError,
+  isUsbSerialJtag,
+  requestCrossPlatformSerialPort,
+  settleWithin,
+  withTimeout,
+  type DeviceFailureKind,
+  type SerialPortRequestOptions,
+} from './serialTransport';
 
 // 透過 USB MicroPython Raw REPL 極速同步腳本，並支援即時捕捉實機 Traceback
 // 可靠性設計：
@@ -21,6 +34,37 @@ const RAW_WRITE_GAP_MS = 10;
 const FILE_CHUNK_BYTES = 3072;
 /** 開機日誌監聽總期限 */
 export const BOOT_LOG_LISTEN_MS = 7000;
+/**
+ * 單次寫入期限。ESP32-C3 USB-Serial-JTAG 的韌體若不讀 CDC 資料（例如原廠 ESP-IDF 系統沒有安裝 USJ 驅動），
+ * 硬體只收下第一個 64 bytes 封包，之後主機的 transferOut 會一直收到 NAK、promise 永遠不結束。
+ * 因此每次寫入都要有期限，逾時就判定「裝置沒有在讀取」。
+ */
+export const DEFAULT_WRITE_TIMEOUT_MS = 3000;
+/** 開啟序列埠＋探測＋進入 Raw REPL 的整體看門狗 */
+export const CONNECT_WATCHDOG_MS = 12000;
+/** 快速探測期限（硬期限：不因持續收到資料而延長，參考 ViperIDE rawmode.js probeRepl 的做法） */
+export const PROBE_WINDOW_MS = 1500;
+
+/** 看得出是 MicroPython 的回應（提示字元、raw REPL 標語、開機標語、本平台 boot.py 的標記） */
+const MICROPYTHON_MARKERS = /(>>> |raw REPL; CTRL-B to exit|MicroPython v\d|Type "help\(\)" for more information|Traceback \(most recent call last\)|===PASSPORT_|MPY: soft reboot)/;
+/** ESP-IDF 原廠系統的日誌樣式，例如 "I (1234) bsp: ..." 或原廠 main.c 的開機字串 */
+const ESP_IDF_LOG = /(^|[\r\n])(\x1b\[[0-9;]*m)?[IWEDV] \(\d+\) [\w.-]+:|FoloToy AI Passport BSP demo/;
+
+export interface ProbeResult {
+  kind: 'micropython' | DeviceFailureKind;
+  bytes: number;
+  preview: string;
+  raw: string;
+}
+
+/** 依探測時收到的資料判斷掌機目前的系統 */
+export function classifyProbeResponse(raw: string, writeTimedOut = false): ProbeResult['kind'] {
+  if (MICROPYTHON_MARKERS.test(raw)) return 'micropython';
+  if (raw.length === 0) return 'no-response';
+  if (ESP_IDF_LOG.test(raw)) return 'factory-firmware';
+  if (writeTimedOut) return 'no-response';
+  return 'not-micropython';
+}
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
@@ -76,16 +120,82 @@ export class RawReplSession {
   /** null = 尚未探測 */
   private rawPasteSupported: boolean | null = null;
 
-  constructor(private port: SerialPort) {}
+  /** 曾發生寫入逾時：串流可能卡著一個永遠不會結束的 transfer，之後不可再寫，關閉時必須強制釋放 */
+  poisoned = false;
+  /** 開機以來從裝置收到的總位元組數（診斷用） */
+  totalReceived = 0;
+  private writeTimeoutMs: number;
+  private closed = false;
 
-  async open(): Promise<void> {
-    await this.port.open({ baudRate: 115200 });
+  constructor(
+    private port: SerialPort,
+    opts: { writeTimeoutMs?: number } = {}
+  ) {
+    this.writeTimeoutMs = opts.writeTimeoutMs ?? DEFAULT_WRITE_TIMEOUT_MS;
+  }
+
+  async open(timeoutMs = 6000): Promise<void> {
+    try {
+      await withTimeout(this.port.open({ baudRate: 115200 }), timeoutMs, '開啟序列埠');
+    } catch (err) {
+      if (err instanceof OperationTimeoutError) this.poisoned = true;
+      throw err;
+    }
     if (!this.port.readable || !this.port.writable) {
       throw new Error('無法開啟序列埠讀寫串流');
     }
     this.reader = this.port.readable.getReader();
     this.writer = this.port.writable.getWriter();
     this.pumpPromise = this.pump();
+  }
+
+  /** 設定即時資料監聽（UTF-8 解碼後的文字） */
+  setDataListener(fn: ((text: string) => void) | null): void {
+    this.dataListener = fn;
+  }
+
+  isPumpDone(): boolean {
+    return this.pumpDone;
+  }
+
+  waitForDataPublic(ms: number): Promise<void> {
+    return this.waitForData(ms);
+  }
+
+  /** 原始緩衝的快照（診斷用，不會清除緩衝） */
+  peekBuffer(): string {
+    return this.buffer;
+  }
+
+  /**
+   * 快速探測：送出 Enter、Ctrl-C ×2（中斷執行中的作品）與 Ctrl-B（讓 MicroPython 從 raw 或一般 REPL 印出標語與 >>>），
+   * 一次寫入一個封包（USB-Serial-JTAG 硬體即使韌體不讀也收得下 64 bytes，不會因第二次寫入卡住）。
+   * 以硬期限收集回應：看到 MicroPython 標記就提早結束。
+   */
+  async probe(windowMs = PROBE_WINDOW_MS): Promise<ProbeResult> {
+    this.clearBuffer();
+    let writeTimedOut = false;
+    try {
+      await this.writeBytes(new Uint8Array([0x0d, 0x03, 0x03, 0x02]));
+    } catch (err) {
+      if (!(err instanceof OperationTimeoutError)) throw err;
+      writeTimedOut = true;
+    }
+    const deadline = Date.now() + windowMs;
+    while (!writeTimedOut && Date.now() < deadline && !this.pumpDone) {
+      if (MICROPYTHON_MARKERS.test(this.buffer)) {
+        await this.waitForData(80); // 讓提示字元後的殘餘資料進來
+        break;
+      }
+      await this.waitForData(deadline - Date.now());
+    }
+    const raw = this.buffer;
+    return {
+      kind: classifyProbeResponse(raw, writeTimedOut),
+      bytes: raw.length,
+      preview: escapePreview(raw),
+      raw,
+    };
   }
 
   /** 背景讀取幫浦：唯一呼叫 reader.read() 的地方 */
@@ -97,6 +207,7 @@ export class RawReplSession {
         const { value, done } = await reader.read();
         if (done) break;
         if (value && value.length) {
+          this.totalReceived += value.length;
           this.buffer += bytesToBinaryString(value);
           if (this.dataListener) {
             const text = this.logDecoder.decode(value, { stream: true });
@@ -139,7 +250,13 @@ export class RawReplSession {
 
   async writeBytes(data: Uint8Array): Promise<void> {
     if (!this.writer) throw new Error('序列埠寫入未就緒');
-    await this.writer.write(data);
+    if (this.poisoned) throw new Error('序列埠寫入已失效（先前寫入逾時）');
+    try {
+      await withTimeout(this.writer.write(data), this.writeTimeoutMs, '寫入裝置');
+    } catch (err) {
+      if (err instanceof OperationTimeoutError) this.poisoned = true;
+      throw err;
+    }
   }
 
   async writeText(text: string): Promise<void> {
@@ -352,6 +469,14 @@ export class RawReplSession {
     await this.commitFiles([path]);
   }
 
+  /** 刪除裝置上的檔案（不存在就略過） */
+  async removeFiles(paths: string[]): Promise<void> {
+    if (paths.length === 0) return;
+    await this.execRaw(
+      `import os\nfor _p in ${JSON.stringify(paths)}:\n try:\n  os.remove(_p)\n except OSError:\n  pass\n`
+    );
+  }
+
   async removeTempFiles(paths: string[]): Promise<void> {
     if (paths.length === 0) return;
     await this.execRaw(
@@ -387,34 +512,54 @@ export class RawReplSession {
     return extractDeviceTraceback(logAcc);
   }
 
+  /**
+   * 釋放所有資源；每一步都有期限，保證一定會結束。
+   * 寫入曾逾時（poisoned）時，先強制關閉底層 USB 裝置讓懸空的 transfer 失敗，
+   * 否則 writer.abort()／port.close() 會等那個永遠不結束的 write 而一起卡死。
+   */
   async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
     this.dataListener = null;
-    try {
-      await this.reader?.cancel();
-    } catch {
-      // ignore
-    }
-    try {
-      await this.pumpPromise;
-    } catch {
-      // ignore
-    }
-    try {
-      this.reader?.releaseLock();
-    } catch {
-      // ignore
-    }
-    try {
-      this.writer?.releaseLock();
-    } catch {
-      // ignore
-    }
+    const reader = this.reader;
+    const writer = this.writer;
     this.reader = null;
     this.writer = null;
+
+    if (this.poisoned) {
+      await forceReleaseSerialPort(this.port);
+    }
+    await settleWithin(reader?.cancel(), 800);
+    await settleWithin(this.pumpPromise, 800);
     try {
-      await this.port.close();
+      reader?.releaseLock();
     } catch {
       // ignore
+    }
+    if (writer) {
+      if (this.poisoned) {
+        // 不 await：abort 會等進行中的 write；裝置已強制關閉時它會隨之結束
+        void writer.abort().catch(() => undefined);
+      } else {
+        try {
+          writer.releaseLock();
+        } catch {
+          // ignore
+        }
+      }
+    }
+    if (!this.poisoned) {
+      const ok = await settleWithin(
+        (async () => {
+          try {
+            await this.port.close();
+          } catch {
+            // ignore
+          }
+        })(),
+        1500
+      );
+      if (!ok) await forceReleaseSerialPort(this.port);
     }
   }
 }
@@ -434,6 +579,44 @@ export interface RawReplSyncOptions extends SerialPortRequestOptions {
   forceAll?: boolean;
   /** 開機日誌監聽總期限（毫秒） */
   bootLogListenMs?: number;
+  /** 單次寫入期限（毫秒），預設 DEFAULT_WRITE_TIMEOUT_MS */
+  writeTimeoutMs?: number;
+  /** 開啟＋探測＋進入傳輸模式的整體看門狗（毫秒），預設 CONNECT_WATCHDOG_MS */
+  connectWatchdogMs?: number;
+  /** 探測期限（毫秒），預設 PROBE_WINDOW_MS */
+  probeWindowMs?: number;
+}
+
+const FAILURE_MESSAGES: Record<DeviceFailureKind, string> = {
+  'no-response':
+    '掌機沒有回應傳輸指令。這台掌機可能還是原廠系統，或還沒裝過本平台的底座，需要先做一次「完整安裝」。',
+  'factory-firmware':
+    '這台掌機目前是原廠系統，不是本平台的系統，需要先做一次「完整安裝」才能快速同步。',
+  'not-micropython':
+    '這台掌機目前不是本平台的系統（例如原廠系統），需要先做一次「完整安裝」。',
+  timeout: '連線掌機逾時，掌機一直沒有完成切換傳輸模式。請拔插 USB 線再試，或改用「完整安裝」。',
+  failed: '傳送沒有成功。',
+};
+
+/** 把任何錯誤包成帶診斷資訊的 DeviceTransportError（已是的話補上步驟資訊） */
+function toTransportError(
+  err: unknown,
+  port: SerialPort,
+  step: string,
+  probe: ProbeResult | null,
+  kind?: DeviceFailureKind
+): DeviceTransportError {
+  if (isDeviceTransportError(err)) return err;
+  const raw = (err as Error)?.message || String(err);
+  const k: DeviceFailureKind = kind ?? (err instanceof OperationTimeoutError ? 'timeout' : 'failed');
+  const diag = {
+    ...baseDiagnostics(port, step),
+    ...(probe ? { probeBytes: probe.bytes, probePreview: probe.preview } : {}),
+    error: raw,
+  };
+  // failed：保留原本具體的錯誤說明（例如裝置執行錯誤、檔案驗證失敗）
+  const msg = k === 'failed' ? raw : FAILURE_MESSAGES[k];
+  return new DeviceTransportError(msg, k, diag);
 }
 
 export async function syncViaRawRepl(
@@ -449,13 +632,35 @@ export async function syncViaRawRepl(
   const port = options.port ?? (await requestCrossPlatformSerialPort(options));
   onProgress?.(8, '正在準備作品檔案...');
   const compiledBitmaps = await compileBitmapsForApp(mainPy, customSvgAssets);
-  const session = new RawReplSession(port);
+  const session = new RawReplSession(port, { writeTimeoutMs: options.writeTimeoutMs });
   const written: string[] = [];
+  let step = 'open';
+  let probe: ProbeResult | null = null;
 
   try {
-    await session.open();
-    onProgress?.(15, '正在喚醒 AI Passport 並切換傳輸模式...');
-    await session.enterRawRepl();
+    // 整體看門狗：開啟＋探測＋進入 Raw REPL 不可超過期限（逾時就強制釋放序列埠，畫面一定會結束轉圈）
+    const connect = (async () => {
+      await session.open();
+      onProgress?.(15, '正在喚醒 AI Passport 並切換傳輸模式...');
+      step = 'probe';
+      probe = await session.probe(options.probeWindowMs);
+      if (probe.kind !== 'micropython') {
+        // 不是本平台的 MicroPython 底座（或完全沒回應）：快速失敗，不再重試拖時間
+        throw toTransportError(new Error(`probe: ${probe.kind}`), port, step, probe, probe.kind);
+      }
+      step = 'enter-raw-repl';
+      await session.enterRawRepl();
+    })();
+    try {
+      await withTimeout(connect, options.connectWatchdogMs ?? CONNECT_WATCHDOG_MS, '連線掌機');
+    } catch (err) {
+      if (err instanceof OperationTimeoutError && err.message.startsWith('連線掌機')) {
+        session.poisoned = true; // 還有東西卡在串流上：關閉時走強制釋放
+        connect.catch(() => undefined);
+      }
+      throw err;
+    }
+    step = 'transfer';
 
     // 音訊：含 platform_media.py 與錄音 .raw（每段最大約 96 KB，USB 傳輸需要較久）
     const files = getVfsSourceFiles(mainPy, compiledBitmaps, media).map((f) => ({
@@ -496,16 +701,101 @@ export async function syncViaRawRepl(
       doneBytes += f.bytes.length;
     }
     onProgress?.(86, '正在套用新檔案...');
+    // 舊版留下的 passport.py 等會比新的 .mpy 優先被 import（MicroPython 先找 .py），改名前先刪掉
+    await session.removeFiles(STALE_DEVICE_FILES.map((n) => `/${n}`));
     await session.commitFiles(written);
     written.length = 0;
 
     onProgress?.(90, '傳送完成！正在重啟 AI Passport 並檢查啟動狀態...');
+    step = 'soft-reset';
     const detectedTraceback = await session.softResetAndClose(onLog, options.bootLogListenMs);
     onProgress?.(100, detectedTraceback ? '已同步，但偵測到實機執行錯誤！' : '同步成功！作品已在 AI Passport 上啟動囉！');
     return { detectedTraceback, skippedFiles: skipped };
   } catch (err) {
-    await session.removeTempFiles(written);
+    if (!session.poisoned && written.length > 0) await session.removeTempFiles(written);
     await session.close();
-    throw err;
+    throw toTransportError(err, port, step, probe);
   }
+}
+
+// ---------------------------------------------------------------------------
+// 給大人用的診斷工具：讀取掌機開機訊息
+// ---------------------------------------------------------------------------
+
+export interface BootLogResult {
+  text: string;
+  bytes: number;
+  usbId: string;
+  adapter: string;
+  platform: string;
+  /** 使用的重開方式 */
+  resetMethod: 'usb-jtag-rts' | 'ctrl-d' | 'none';
+  /** 擷取過程中的非致命錯誤 */
+  notes: string[];
+}
+
+/**
+ * 重新啟動掌機並擷取約 durationMs 的序列輸出（原文）。不依賴 REPL：
+ * - ESP32-C3 USB-Serial-JTAG（303A:1001）：以 RTS 脈衝做硬體重置（與 esptool-js HardReset 相同：DTR 先放低，
+ *   因為 DTR 高＋重置會讓晶片進下載模式），不論掌機跑的是原廠系統、MicroPython 或卡在開機迴圈都能看到開機日誌。
+ * - 其他介面（CH340 等）或 RTS 沒有作用：改送 Ctrl-C、Ctrl-D 做 MicroPython 軟重啟。
+ * 以硬期限結束並強制釋放序列埠，本身不會卡住。
+ */
+export async function readDeviceBootLog(
+  port: SerialPort,
+  opts: { durationMs?: number; onText?: (text: string) => void; writeTimeoutMs?: number } = {}
+): Promise<BootLogResult> {
+  const durationMs = opts.durationMs ?? 8000;
+  const session = new RawReplSession(port, { writeTimeoutMs: opts.writeTimeoutMs ?? 1500 });
+  const diag = baseDiagnostics(port, 'boot-log');
+  const notes: string[] = [];
+  let resetMethod: BootLogResult['resetMethod'] = 'none';
+  let text = '';
+  try {
+    await session.open();
+    session.setDataListener((t) => {
+      text += t;
+      opts.onText?.(t);
+    });
+    const signals = port as unknown as { setSignals?: (s: Record<string, boolean>) => Promise<void> };
+    if (isUsbSerialJtag(port) && typeof signals.setSignals === 'function') {
+      try {
+        await withTimeout(signals.setSignals({ dataTerminalReady: false, requestToSend: false }), 1000, 'DTR');
+        await withTimeout(signals.setSignals({ requestToSend: true }), 1000, 'RTS');
+        await sleep(100);
+        await withTimeout(signals.setSignals({ requestToSend: false }), 1000, 'RTS');
+        resetMethod = 'usb-jtag-rts';
+      } catch (err) {
+        notes.push(`reset: ${(err as Error).message}`);
+      }
+    }
+    const deadline = Date.now() + durationMs;
+    let triedSoft = false;
+    while (Date.now() < deadline && !session.isPumpDone()) {
+      // 1.5 秒內什麼都沒收到：改用 MicroPython 軟重啟（Ctrl-C 中斷、Ctrl-B 回一般 REPL、Ctrl-D 重啟）
+      if (!triedSoft && session.totalReceived === 0 && Date.now() > deadline - durationMs + 1500) {
+        triedSoft = true;
+        try {
+          await session.writeBytes(new Uint8Array([0x03, 0x03, 0x02, 0x04]));
+          if (resetMethod === 'none') resetMethod = 'ctrl-d';
+        } catch (err) {
+          notes.push(`ctrl-d: ${(err as Error).message}`);
+        }
+      }
+      await session.waitForDataPublic(Math.min(300, Math.max(1, deadline - Date.now())));
+    }
+  } catch (err) {
+    notes.push(`error: ${(err as Error).message}`);
+  } finally {
+    await session.close();
+  }
+  return {
+    text,
+    bytes: session.totalReceived,
+    usbId: diag.usbId,
+    adapter: diag.adapter,
+    platform: diag.platform,
+    resetMethod,
+    notes,
+  };
 }

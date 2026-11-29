@@ -12,6 +12,90 @@ export interface FakeReplOptions {
   beforeExec?: (code: string) => string | void;
 }
 
+/**
+ * 模擬「不是 MicroPython」的裝置，用來測試快速失敗與資源釋放：
+ * - silent：收下資料但永遠不回應（原廠 ESP-IDF 系統沒有安裝 USJ 驅動時的樣子，前幾個 byte 被硬體 FIFO 收下）
+ * - stuck：第一次寫入後的所有寫入永遠不結束（USB OUT 一直 NAK）
+ * - factory：回應 ESP-IDF 日誌
+ * - garbage：回應看不懂的位元組
+ * - prompt-stuck：探測時回 >>>（像 MicroPython），之後的寫入全部卡住（測連線看門狗）
+ */
+export class FakeForeignPort {
+  readable: ReadableStream<Uint8Array> | null = null;
+  writable: WritableStream<Uint8Array> | null = null;
+  private ctrl: ReadableStreamDefaultController<Uint8Array> | null = null;
+  writes = 0;
+  closeCalls = 0;
+  closed = false;
+  readerCancelled = false;
+  /** 模擬 WebUSB USBDevice.close()：讓卡住的 write 失敗 */
+  private rejectStuck: Array<(e: Error) => void> = [];
+  signals: Array<Record<string, boolean>> = [];
+
+  constructor(
+    public mode: 'silent' | 'stuck' | 'factory' | 'garbage' | 'prompt-stuck',
+    private info = { usbVendorId: 0x303a, usbProductId: 0x1001 },
+    /** close() 是否像 polyfill 一樣在寫入卡住時跟著卡住 */
+    private closeHangsWhenStuck = true
+  ) {}
+
+  getInfo() {
+    return this.info;
+  }
+
+  async setSignals(s: Record<string, boolean>) {
+    this.signals.push(s);
+  }
+
+  async open(): Promise<void> {
+    this.readable = new ReadableStream<Uint8Array>({
+      start: (c) => {
+        this.ctrl = c;
+      },
+      cancel: () => {
+        this.readerCancelled = true;
+        this.ctrl = null;
+      },
+    });
+    this.writable = new WritableStream<Uint8Array>({
+      write: () => {
+        this.writes++;
+        if ((this.mode === 'stuck' || this.mode === 'prompt-stuck') && this.writes > 1) {
+          return new Promise<void>((_, reject) => this.rejectStuck.push(reject));
+        }
+        if (this.mode === 'prompt-stuck') this.emit('\r\n>>> ');
+        if (this.mode === 'factory') this.emit('I (1234) main: FoloToy AI Passport BSP demo 启动\r\n');
+        if (this.mode === 'garbage') this.emit('\x00\xff\x12garbage\x7f');
+        return undefined;
+      },
+    });
+  }
+
+  /** 測試用：模擬 USBDevice.close() 使進行中的 transfer 失敗 */
+  forceDeviceClose() {
+    for (const r of this.rejectStuck) r(new Error('NetworkError: device closed'));
+    this.rejectStuck = [];
+  }
+
+  async close(): Promise<void> {
+    this.closeCalls++;
+    if (this.closeHangsWhenStuck && this.rejectStuck.length > 0) {
+      await new Promise(() => undefined); // 與 polyfill 相同：await writable.abort() 會等卡住的 write
+    }
+    this.closed = true;
+  }
+
+  private emit(s: string) {
+    const u = new Uint8Array(s.length);
+    for (let i = 0; i < s.length; i++) u[i] = s.charCodeAt(i) & 0xff;
+    try {
+      this.ctrl?.enqueue(u);
+    } catch {
+      // closed
+    }
+  }
+}
+
 const enc = new TextEncoder();
 
 export class FakeRawReplPort {
@@ -95,6 +179,12 @@ export class FakeRawReplPort {
         this.emit('raw REPL; CTRL-B to exit\r\n>');
       } else if (b === 0x04) {
         this.softReboot();
+      } else if (b === 0x03) {
+        // 與實機相同：一般 REPL 收到 Ctrl-C 會換行並重新印出提示字元
+        this.emit('\r\n>>> ');
+      } else if (b === 0x02) {
+        // 一般 REPL 收到 Ctrl-B 會印出開機標語
+        this.emit('\r\nMicroPython v1.30.0-preview on 2026-01-01; FoloToy AI Passport with ESP32-C3\r\nType "help()" for more information.\r\n>>> ');
       }
       return;
     }

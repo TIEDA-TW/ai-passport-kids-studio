@@ -7,6 +7,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const transportCtor = vi.fn();
 const writeFlash = vi.fn();
+const loaderCtor = vi.fn();
+const mainImpl = vi.fn(async () => {});
 const callOrder: string[] = [];
 
 vi.mock('esptool-js', () => {
@@ -22,7 +24,12 @@ vi.mock('esptool-js', () => {
     async disconnect() {}
   }
   class ESPLoader {
-    async main() {}
+    constructor(o: unknown) {
+      loaderCtor(o);
+    }
+    async main() {
+      return mainImpl();
+    }
     async writeFlash(o: unknown) {
       return writeFlash(o);
     }
@@ -56,6 +63,9 @@ afterEach(() => {
   vi.unstubAllGlobals();
   transportCtor.mockReset();
   writeFlash.mockReset();
+  loaderCtor.mockReset();
+  mainImpl.mockReset();
+  mainImpl.mockImplementation(async () => {});
   callOrder.length = 0;
 });
 
@@ -178,5 +188,88 @@ describe('espFlasher', () => {
       onProgress: () => {},
     });
     expect(requestPort).not.toHaveBeenCalled();
+  });
+
+  it('ESP32-C3 USB-Serial-JTAG（303A:1001）維持 115200，不觸發 esptool 的關閉重開；其他晶片用 460800', async () => {
+    const usj = { getInfo: () => ({ usbVendorId: 0x303a, usbProductId: 0x1001 }) } as unknown as SerialPort;
+    await flasher.flashFullFirmwareOverUsb({ appName: 'a', mainPy: 'x', includeBaseFirmware: false, port: usj, onProgress: () => {} });
+    expect((loaderCtor.mock.calls[0][0] as { baudrate: number }).baudrate).toBe(115200);
+    const ch340 = { getInfo: () => ({ usbVendorId: 0x1a86, usbProductId: 0x7523 }) } as unknown as SerialPort;
+    await flasher.flashFullFirmwareOverUsb({ appName: 'a', mainPy: 'x', includeBaseFirmware: false, port: ch340, onProgress: () => {} });
+    expect((loaderCtor.mock.calls[1][0] as { baudrate: number }).baudrate).toBe(460800);
+  });
+
+  it('連線晶片永遠沒有回應：期限到就拋出帶診斷資訊的逾時錯誤並釋放序列埠', async () => {
+    mainImpl.mockImplementation(() => new Promise(() => undefined));
+    let closed = false;
+    const port = {
+      getInfo: () => ({ usbVendorId: 0x303a, usbProductId: 0x1001 }),
+      close: async () => {
+        closed = true;
+      },
+    } as unknown as SerialPort;
+    const t0 = Date.now();
+    const err = (await flasher
+      .flashFullFirmwareOverUsb({ appName: 'a', mainPy: 'x', includeBaseFirmware: true, port, onProgress: () => {}, connectTimeoutMs: 200 })
+      .catch((e) => e)) as InstanceType<typeof serial.DeviceTransportError>;
+    expect(Date.now() - t0).toBeLessThan(3000);
+    expect(serial.isDeviceTransportError(err)).toBe(true);
+    expect(err.kind).toBe('timeout');
+    expect(err.diagnostics.step).toBe('flash-connect');
+    expect(err.diagnostics.usbId).toBe('303A:1001');
+    expect(closed).toBe(true);
+    expect(writeFlash).not.toHaveBeenCalled();
+  });
+
+  it('寫入階段以「無進度」計時：持續回報進度就不會被看門狗中斷', async () => {
+    writeFlash.mockImplementation(async (o: { reportProgress: (i: number, w: number, t: number) => void }) => {
+      for (let i = 1; i <= 5; i++) {
+        await new Promise((r) => setTimeout(r, 60));
+        o.reportProgress(0, i, 5);
+      }
+    });
+    await flasher.flashFullFirmwareOverUsb({
+      appName: 'a',
+      mainPy: 'x',
+      includeBaseFirmware: false,
+      port: {} as SerialPort,
+      onProgress: () => {},
+      stallTimeoutMs: 150,
+    });
+    writeFlash.mockImplementation(() => new Promise(() => undefined));
+    const err = await flasher
+      .flashFullFirmwareOverUsb({ appName: 'a', mainPy: 'x', includeBaseFirmware: false, port: {} as SerialPort, onProgress: () => {}, stallTimeoutMs: 150 })
+      .catch((e) => e);
+    expect(err.kind).toBe('timeout');
+    expect(err.diagnostics.step).toBe('flash-write');
+  });
+});
+
+describe('診斷資訊格式', () => {
+  it('escapePreview 跳脫不可見字元、formatDiagnostics 列出 VID:PID／介面卡／平台／步驟', () => {
+    const BS = String.fromCharCode(92);
+    expect(serial.escapePreview('a'+String.fromCharCode(13,10,0,255))).toBe(['a'+BS+'r'+BS+'n'+BS+'x00'+BS+'xff'].join(''));
+    expect(serial.escapePreview('x'.repeat(200)).length).toBe(80);
+    const text = serial.formatDiagnostics({
+      usbId: '303A:1001',
+      adapter: 'webusb-cdc',
+      platform: 'android',
+      step: 'probe',
+      probeBytes: 0,
+      error: 'probe: no-response',
+    });
+    expect(text).toContain('USB: 303A:1001');
+    expect(text).toContain('adapter: webusb-cdc');
+    expect(text).toContain('platform: android');
+    expect(text).toContain('step: probe');
+    expect(text).toContain('probe bytes: 0');
+  });
+
+  it('WebUSB 包裝的 port 會記下介面卡種類與 VID:PID', async () => {
+    const requestDevice = vi.fn().mockResolvedValue({ vendorId: 0x303a, productId: 0x1001 });
+    stubNavigator({ usb: { requestDevice } });
+    const port = await serial.requestCrossPlatformSerialPort();
+    expect(serial.getSerialAdapterKind(port)).toBe('webusb-cdc');
+    expect(serial.formatUsbId(serial.getPortUsbIds(port))).toBe('303A:1001');
   });
 });

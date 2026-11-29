@@ -74,6 +74,18 @@ export function stripPythonComments(code: string): string {
   return out.join('');
 }
 
+/**
+ * 移除 def／class 正下方的 docstring（三引號字串）。docstring 不會畫在掌機螢幕上（底座未開啟
+ * MICROPY_ENABLE_DOC_STRING），但其中的中文會讓字型子集與 font_cache.py 大幅膨脹、在無 PSRAM 的 ESP32-C3 上多佔 RAM。
+ * 只處理「def/class 行之後第一個敘述就是三引號字串」的情況，一般字串（例如 HTML 模板）保持不變。
+ */
+export function stripPythonDocstrings(code: string): string {
+  return code.replace(
+    /^([ \t]*(?:async[ \t]+)?(?:def|class)[ \t][^\n]*:[ \t]*\r?\n[ \t]*)("""|''')[\s\S]*?\2/gm,
+    (_m, head: string) => `${head}""`
+  );
+}
+
 export function extractNonAsciiChars(code: string): string[] {
   const stripped = stripPythonComments(code);
   const seen = new Set<string>();

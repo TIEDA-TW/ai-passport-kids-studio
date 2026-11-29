@@ -2,7 +2,17 @@ import { ESPLoader, Transport, type FlashOptions, type IEspLoaderTerminal } from
 import type { FlashProgress } from '../types/app';
 import { VFS_OFFSET, packageAppBin } from './binPackager';
 import type { PlatformMediaBundle } from './mediaInjector';
-import { requestCrossPlatformSerialPort, type SerialPortRequestOptions } from './serialTransport';
+import {
+  DeviceTransportError,
+  OperationTimeoutError,
+  baseDiagnostics,
+  forceReleaseSerialPort,
+  isDeviceTransportError,
+  isUsbSerialJtag,
+  requestCrossPlatformSerialPort,
+  settleWithin,
+  type SerialPortRequestOptions,
+} from './serialTransport';
 
 // 透過 esptool-js 進行完整 ESP32-C3 韌體燒錄（首次安裝底座或防變磚救援）
 
@@ -99,6 +109,43 @@ export function createFlashProgressCalculator(fileSizes: number[], range: { from
   };
 }
 
+/** 連線晶片的期限：esptool-js 內建 7 次 × 5 次同步，裝置沒回應時寫入可能永遠卡住，因此另加整體期限 */
+export const FLASH_CONNECT_TIMEOUT_MS = 30000;
+/**
+ * 寫入階段的「無進度」期限。esptool-js 擦除區塊的期限是每 MB 30 秒（timeoutPerMb），
+ * 2.5 MB 底座最壞約 75 秒才會有第一個進度，因此不用固定總期限，而是每次進度回報重新計時。
+ */
+export const FLASH_STALL_TIMEOUT_MS = 90000;
+
+/** 會隨進度重新計時的看門狗：stall() 回傳的 promise 在逾時時 reject */
+class StallWatchdog {
+  private timer: ReturnType<typeof setTimeout> | null = null;
+  private rejectFn: ((e: Error) => void) | null = null;
+  readonly fired: Promise<never>;
+  constructor(
+    private ms: number,
+    private what: () => string
+  ) {
+    this.fired = new Promise<never>((_, reject) => {
+      this.rejectFn = reject;
+    });
+    this.fired.catch(() => undefined);
+    this.kick();
+  }
+  setLimit(ms: number) {
+    this.ms = ms;
+    this.kick();
+  }
+  kick() {
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = setTimeout(() => this.rejectFn?.(new OperationTimeoutError(this.what(), this.ms)), this.ms);
+  }
+  stop() {
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = null;
+  }
+}
+
 export async function flashFullFirmwareOverUsb(params: {
   appName: string;
   mainPy: string;
@@ -114,6 +161,10 @@ export async function flashFullFirmwareOverUsb(params: {
   portRequest?: SerialPortRequestOptions;
   /** 寫入後讓晶片計算 MD5 並比對，預設 true */
   verifyMd5?: boolean;
+  /** 連線晶片（重置、同步、載入 stub）的期限，預設 FLASH_CONNECT_TIMEOUT_MS */
+  connectTimeoutMs?: number;
+  /** 寫入階段「多久沒有任何進度」就判定卡住，預設 FLASH_STALL_TIMEOUT_MS（每次進度回報都會重新計時） */
+  stallTimeoutMs?: number;
 }): Promise<void> {
   const { appName, mainPy, includeBaseFirmware, customSvgAssets, onProgress, onTerminalLog } = params;
 
@@ -133,16 +184,26 @@ export async function flashFullFirmwareOverUsb(params: {
     write: (data: string) => onTerminalLog?.(data),
   };
 
+  // ESP32-C3 原生 USB-Serial-JTAG 不使用 baud rate（USB 全速傳輸），維持 115200 可避免 esptool-js 在 changeBaudrate 時
+  // 關閉再重開序列埠（web-serial-polyfill 沒有 setBaudRate，只能 close＋open；close 在 Android WebUSB 上是卡住的高風險點）。
+  const usj = isUsbSerialJtag(port);
+  let step = 'connect';
+  const watchdog = new StallWatchdog(params.connectTimeoutMs ?? FLASH_CONNECT_TIMEOUT_MS, () =>
+    step === 'connect' ? '連線晶片' : '燒錄'
+  );
+  const guard = <T,>(p: Promise<T>): Promise<T> => Promise.race([p, watchdog.fired]);
+  let timedOut = false;
+
   try {
     const loader = new ESPLoader({
       transport,
-      baudrate: 460800,
+      baudrate: usj ? 115200 : 460800,
       romBaudrate: 115200,
       terminal,
     });
 
     onProgress({ stage: 'connecting', percent: 22, message: '正在連線 ESP32-C3 晶片，請勿拔掉傳輸線...' });
-    await loader.main();
+    await guard(loader.main());
 
     const fileArray = includeBaseFirmware
       ? [
@@ -161,6 +222,7 @@ export async function flashFullFirmwareOverUsb(params: {
       eraseAll: false,
       compress: true,
       reportProgress: (fileIndex: number, written: number, total: number) => {
+        watchdog.kick();
         const pct = calcPercent(fileIndex, written, total);
         onProgress({
           stage: 'writing',
@@ -172,15 +234,43 @@ export async function flashFullFirmwareOverUsb(params: {
       calculateMD5Hash: params.verifyMd5 === false ? undefined : (image: Uint8Array) => md5Hex(image),
     };
 
-    await loader.writeFlash(options);
+    step = 'write';
+    watchdog.setLimit(params.stallTimeoutMs ?? FLASH_STALL_TIMEOUT_MS);
+    await guard(loader.writeFlash(options));
+    watchdog.stop();
     onProgress({ stage: 'verifying', percent: 99, message: '燒錄並驗證完成，正在重新啟動 AI Passport...' });
-    await loader.after('hard_reset');
+    step = 'reset';
+    // 重置本身失敗不影響已寫入的內容（掌機拔插電也會重新開機）
+    await settleWithin(loader.after('hard_reset'), 3000);
     onProgress({ stage: 'done', percent: 100, message: '全部完成！快拿起 AI Passport 試玩吧！' });
-  } finally {
-    try {
-      await transport.disconnect();
-    } catch {
-      // ignore disconnect cleanup errors
+  } catch (err) {
+    if (err instanceof OperationTimeoutError) timedOut = true;
+    if (isDeviceTransportError(err)) throw err;
+    const raw = (err as Error)?.message || String(err);
+    const diag = { ...baseDiagnostics(port, `flash-${step}`), error: raw };
+    if (timedOut) {
+      throw new DeviceTransportError(
+        step === 'connect'
+          ? '連不上掌機的晶片（等太久沒有回應）。請拔掉 USB 線再插回去，然後再試一次；也可以改用電腦版 Chrome。'
+          : '寫入掌機時卡住了（很久沒有進度）。請拔插 USB 線後再做一次完整安裝。',
+        'timeout',
+        diag
+      );
     }
+    throw new DeviceTransportError(raw, 'failed', diag);
+  } finally {
+    watchdog.stop();
+    // disconnect 也要有期限：硬體重置後 WebUSB 裝置可能已經失效，polyfill 的 close 會卡住
+    const ok = await settleWithin(
+      (async () => {
+        try {
+          await transport.disconnect();
+        } catch {
+          // ignore disconnect cleanup errors
+        }
+      })(),
+      timedOut ? 500 : 2500
+    );
+    if (!ok || timedOut) await forceReleaseSerialPort(port);
   }
 }

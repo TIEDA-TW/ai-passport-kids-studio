@@ -346,6 +346,108 @@ def _be565(color):
     return ((c & 0xFF) << 8) | (c >> 8)
 
 
+# ---------------------------------------------------------------------------
+# 二進位字型／貼圖：font.bin、assets.bin（由瀏覽器打包時產生）
+# 以前整份 font_cache.py／asset_cache.py 會被 import 成 dict（十六進位字串），在無 PSRAM 的 ESP32-C3 上
+# 一個作品就可能吃掉 60 KB 以上的堆積。現在只在開機時讀入很小的索引，字形／貼圖用到時才從檔案讀出來。
+# font.bin 格式：b"APF1" + u16 個數 + u32 資料區起點 + 每字 [u8 鍵長][UTF-8 鍵][u8 尺寸遮罩 1=12px 2=16px 4=24px][u32 位移]，
+#   資料區每字依序放 12px(24 B)、16px(32 B)、24px(72 B) 中存在的尺寸。
+# assets.bin 格式：b"APA1" + u16 個數 + u32 資料區起點 + 每張 [u8 鍵長][UTF-8 鍵][u32 位移][u32 長度]，資料區是 RLE 原始位元組。
+# ---------------------------------------------------------------------------
+_GLYPH_SIZES = ((12, 1, 24), (16, 2, 32), (24, 4, 72))
+_OOM_FLAGS = {}
+
+
+def _report_oom(tag):
+    """記憶體不足不可靜默：從 USB 印出標記與剩餘堆積，並記下讓螢幕顯示提示"""
+    _OOM_FLAGS[tag] = True
+    try:
+        gc.collect()
+        print("===PASSPORT_%s_OOM===" % tag, "free", gc.mem_free())
+    except Exception:
+        print("===PASSPORT_%s_OOM===" % tag)
+
+
+class _BinStore:
+    def __init__(self, path, magic, font):
+        self._path = path
+        self._magic = magic
+        self._font = font
+        self._idx = None
+
+    def _index(self):
+        if self._idx is not None:
+            return self._idx
+        idx = {}
+        try:
+            with open(self._path, "rb") as f:
+                head = f.read(10)
+                if head[:4] == self._magic:
+                    n = head[4] | (head[5] << 8)
+                    end = head[6] | (head[7] << 8) | (head[8] << 16) | (head[9] << 24)
+                    # 一次讀入整個索引（每字約 9 bytes）再解析，避免大量小讀取產生暫時物件
+                    b = f.read(end - 10)
+                    p = 0
+                    for _ in range(n):
+                        kl = b[p]
+                        k = str(b[p + 1 : p + 1 + kl], "utf-8")
+                        p += 1 + kl
+                        if self._font:
+                            # 遮罩與位移合成一個小整數（位移 < 16 MB），不必為每個字配置 tuple
+                            idx[k] = (b[p] << 24) | b[p + 1] | (b[p + 2] << 8) | (b[p + 3] << 16)
+                            p += 5
+                        else:
+                            off = b[p] | (b[p + 1] << 8) | (b[p + 2] << 16) | (b[p + 3] << 24)
+                            ln = b[p + 4] | (b[p + 5] << 8) | (b[p + 6] << 16) | (b[p + 7] << 24)
+                            idx[k] = (off, ln)
+                            p += 8
+                    b = None
+        except MemoryError:
+            idx = {}
+            _report_oom("FONT" if self._font else "ASSET")
+        except Exception:
+            idx = {}
+        self._idx = idx
+        return idx
+
+    def has(self, key):
+        return key in self._index()
+
+    def _read(self, off, n):
+        try:
+            with open(self._path, "rb") as f:
+                f.seek(off)
+                return f.read(n)
+        except MemoryError:
+            _report_oom("FONT" if self._font else "ASSET")
+        except Exception:
+            pass
+        return None
+
+    def glyph(self, ch, px):
+        e = self._index().get(ch)
+        if not e:
+            return None
+        m = e >> 24
+        off = e & 0xFFFFFF
+        for size, bit, nbytes in _GLYPH_SIZES:
+            if m & bit:
+                if size == px:
+                    return self._read(off, nbytes)
+                off += nbytes
+        return None
+
+    def blob(self, key):
+        e = self._index().get(key)
+        if not e:
+            return None
+        return self._read(e[0], e[1])
+
+
+_FONT_BIN = _BinStore("/font.bin", b"APF1", True)
+_ASSET_BIN = _BinStore("/assets.bin", b"APA1", False)
+
+
 def _load_glyph_tables():
     """載入瀏覽器編譯的 12 / 16 / 24px 繁體中文點陣字型表"""
     g12 = {}
@@ -359,6 +461,8 @@ def _load_glyph_tables():
             g12.update(font_cache.GLYPHS_12)
         if hasattr(font_cache, "GLYPHS_24"):
             g24.update(font_cache.GLYPHS_24)
+    except MemoryError:
+        _report_oom("FONT")
     except (ImportError, Exception):
         pass
     try:
@@ -383,6 +487,8 @@ def _load_bitmap_table():
         import asset_cache  # type: ignore[import-not-found]
         if hasattr(asset_cache, "BITMAPS"):
             bitmaps.update(asset_cache.BITMAPS)
+    except MemoryError:
+        _report_oom("ASSET")
     except (ImportError, Exception):
         pass
     try:
@@ -427,15 +533,29 @@ class Display:
         self._bg = BLACK
         self._cmds = []
         self._pending_flush = False
-        self._last_band_sigs = [None] * _NUM_BANDS
         self._shake_until = 0
         self._shake_amp = 0
         self._shake_dx = 0
         self._shake_dy = 0
+        self._bh = _BAND_H
+        self._nb = _NUM_BANDS
 
         if framebuf is not None:
-            self._band_buf = bytearray(self.WIDTH * _BAND_H * 2)
-            self._fb = framebuf.FrameBuffer(self._band_buf, self.WIDTH, _BAND_H, framebuf.RGB565)
+            # 先試 32 列條帶（15 KB），記憶體不足時降級成 16 列（7.5 KB）、8 列，而不是讓整個作品起不來
+            self._band_buf = None
+            for bh in (_BAND_H, 16, 8):
+                try:
+                    gc.collect()
+                    self._band_buf = bytearray(self.WIDTH * bh * 2)
+                    self._bh = bh
+                    self._nb = self.HEIGHT // bh
+                    break
+                except MemoryError:
+                    _report_oom("BAND")
+            if self._band_buf is not None:
+                self._fb = framebuf.FrameBuffer(self._band_buf, self.WIDTH, self._bh, framebuf.RGB565)
+            else:
+                self._fb = None
         else:
             self._band_buf = None
             self._fb = None
@@ -450,6 +570,17 @@ class Display:
             "'": (0, 7, 0, 0, 0), '"': (5, 0, 5, 0, 0), ":": (0, 0x14, 0, 0, 0),
             "-": (8, 8, 8, 8, 8),
         }
+        self._last_band_sigs = [None] * self._nb
+        self._oom_banner()
+
+    def _oom_banner(self):
+        """字型／貼圖／條帶緩衝曾記憶體不足：用底座凍結驅動的英文字在螢幕底部提示（作品仍會繼續跑）"""
+        if not _OOM_FLAGS or not self._lcd:
+            return
+        try:
+            self._lcd.text(("LOW MEM: " + " ".join(sorted(_OOM_FLAGS)))[:38], 2, 310, 0xFFE0, 1, 0x0000)
+        except Exception:
+            pass
 
     def reload_fonts(self):
         self._g12, self._g16, self._g24 = _load_glyph_tables()
@@ -474,10 +605,14 @@ class Display:
         if cached is not None:
             return cached
         hex_str = self._bitmaps_hex.get(name)
+        raw = None
         if not hex_str:
-            return None
+            raw = _ASSET_BIN.blob(name)
+            if not raw:
+                return None
         try:
-            raw = bytes.fromhex(hex_str)
+            if raw is None:
+                raw = bytes.fromhex(hex_str)
             w = raw[0]
             h = raw[1]
             n_col = raw[2]
@@ -506,26 +641,20 @@ class Display:
         raw = self._glyph_bytes.get(key)
         if raw is not None:
             return raw, px
-        if px == 12:
-            hex_data = self._g12.get(ch)
-            if hex_data:
-                raw = bytes.fromhex(hex_data)
+        if px == 12 or px == 24:
+            hex_data = (self._g12 if px == 12 else self._g24).get(ch)
+            raw = bytes.fromhex(hex_data) if hex_data else _FONT_BIN.glyph(ch, px)
+            if raw:
                 self._glyph_bytes[key] = raw
-                return raw, 12
-        elif px == 24:
-            hex_data = self._g24.get(ch)
-            if hex_data:
-                raw = bytes.fromhex(hex_data)
-                self._glyph_bytes[key] = raw
-                return raw, 24
+                return raw, px
         # 退回 16px 字表（確保不缺字、不崩潰）
         key16 = (ch, 16)
         raw16 = self._glyph_bytes.get(key16)
         if raw16 is None:
             hex16 = self._g16.get(ch)
-            if not hex16:
+            raw16 = bytes.fromhex(hex16) if hex16 else _FONT_BIN.glyph(ch, 16)
+            if not raw16:
                 return None, 16
-            raw16 = bytes.fromhex(hex16)
             self._glyph_bytes[key16] = raw16
         return raw16, 16
 
@@ -1117,7 +1246,7 @@ class Display:
             ascii_adv = 7 * mul if mul == 1 else 6 * mul + 1
 
         cx = x
-        band_end = y0 + _BAND_H
+        band_end = y0 + self._bh
         for ch in txt:
             if ord(ch) > 127:
                 if bg_be is not None:
@@ -1203,7 +1332,7 @@ class Display:
 
     def _fb_draw_cmd(self, fb, y0, cmd):
         op = cmd[2]
-        band_end = y0 + _BAND_H
+        band_end = y0 + self._bh
         if op == 0:  # pixel
             fb.pixel(cmd[3], cmd[4] - y0, _be565(cmd[5]))
         elif op == 1:  # rect
@@ -1244,7 +1373,7 @@ class Display:
             elif fill:
                 for dy in range(-r, r + 1):
                     py = cy + dy
-                    if 0 <= py < _BAND_H:
+                    if 0 <= py < self._bh:
                         dx = int((r * r - dy * dy) ** 0.5)
                         fb.hline(cx - dx, py, dx * 2 + 1, col_be)
         elif op == 4:  # text
@@ -1315,7 +1444,7 @@ class Display:
             if dec is None:
                 # 找不到貼圖時安全畫一個小菱形佔位不中斷程式
                 cy_loc = by + 16 * sc - y0
-                if 0 <= cy_loc < _BAND_H and 0 <= bx + 16 * sc < self.WIDTH:
+                if 0 <= cy_loc < self._bh and 0 <= bx + 16 * sc < self.WIDTH:
                     fb.rect(max(0, bx + 8), max(0, cy_loc - 6), 12, 12, _be565(GOLD))
                 return
             w, h, pal_be, rows = dec
@@ -1352,11 +1481,11 @@ class Display:
         bg_be = _be565(self._bg)
         cmds = self._cmds
 
-        for band_idx in range(_NUM_BANDS):
+        for band_idx in range(self._nb):
             buttons.sample()
             audio._pump()
-            y0 = band_idx * _BAND_H
-            y1 = y0 + _BAND_H
+            y0 = band_idx * self._bh
+            y1 = y0 + self._bh
             band_cmds = [c for c in cmds if c[1] > y0 and c[0] < y1]
             sig = (self._bg, tuple(band_cmds))
             if sig == self._last_band_sigs[band_idx]:
@@ -1364,8 +1493,10 @@ class Display:
             fb.fill(bg_be)
             for cmd in band_cmds:
                 self._fb_draw_cmd(fb, y0, cmd)
-            self._lcd.blit(self._band_buf, 0, y0, self.WIDTH, _BAND_H)
+            self._lcd.blit(self._band_buf, 0, y0, self.WIDTH, self._bh)
             self._last_band_sigs[band_idx] = sig
+            if _OOM_FLAGS and y1 >= self.HEIGHT:
+                self._oom_banner()
 
 
 class Buttons:
